@@ -18,6 +18,8 @@ cannot be opened.
 To give a module a settings dialog, set `settings` — a callable that receives
 an empty tk.Frame (the dialog body) and builds the settings into it. The ⚙
 button at the top right of the header only appears on modules that set it.
+Further dialogs go in `tools` (HeaderTool): each gets its own labelled button
+in the header, left of the ⚙.
 """
 
 from __future__ import annotations
@@ -28,10 +30,25 @@ from typing import Callable
 
 from ui.artists_page import build_artists
 from ui.booru_settings_ui import build_booru_settings
+from ui.downloader_page import build_downloader_page
+from ui.downloader_settings_ui import build_artist_settings, build_downloader_settings
 from ui.dupes_page import build_duplicates
 from ui.tagger_page import build_tagger
 from ui.tagger_settings_ui import build_tagger_settings
 from ui.tags_page import build_tags
+from ui.uploader_page import build_uploader_page
+from ui.uploader_settings_ui import build_uploader_settings
+
+
+@dataclass(frozen=True)
+class HeaderTool:
+    """An extra button in the header, next to ⚙, that opens its own dialog."""
+    key: str
+    icon: str
+    title: str
+    builder: Callable[[tk.Frame], "Callable[[], bool] | None"]   # builds the dialog body; may
+    #                                  return can_close() -> bool, asked before the dialog closes
+    size: tuple[int, int] | None = None                 # (width, height); None = fit the content
 
 
 @dataclass(frozen=True)
@@ -43,6 +60,7 @@ class SubFeature:
     builder: Callable[[tk.Frame], None] | None = None   # None → "not plugged in" page
     available: bool = True
     settings: Callable[[tk.Frame], None] | None = None  # None → no ⚙ button
+    tools: tuple[HeaderTool, ...] = ()                  # extra header buttons (beside ⚙)
 
 
 @dataclass(frozen=True)
@@ -62,7 +80,11 @@ FEATURES: tuple[MacroFeature, ...] = (
         "Collect, tag, clean up and publish your media.",
         (
             SubFeature("downloader", "Downloader", "⬇",
-                       "Download galleries from your artist list."),
+                       "Download galleries from your artist list.",
+                       builder=build_downloader_page,
+                       settings=build_downloader_settings,
+                       tools=(HeaderTool("artist_settings", "🎨", "Artist settings",
+                                         build_artist_settings, size=(1100, 760)),)),
             SubFeature("tag_media", "Tag Media", "🏷",
                        "Batch-tag downloaded media, with AI suggestions.",
                        builder=build_tagger,
@@ -71,7 +93,9 @@ FEATURES: tuple[MacroFeature, ...] = (
                        "Find and resolve duplicate and near-duplicate files.",
                        builder=build_duplicates),
             SubFeature("uploader", "Uploader", "⬆",
-                       "Upload your tagged media to a booru."),
+                       "Upload your tagged media to a booru.",
+                       builder=build_uploader_page,
+                       settings=build_uploader_settings),
         ),
     ),
     MacroFeature(

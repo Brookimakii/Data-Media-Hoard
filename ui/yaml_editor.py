@@ -991,7 +991,12 @@ def open_yaml_editor(
     catalogue_path: str,
     config_path: str,
     on_saved: Callable[[str], None] | None = None,
+    initial_tab: str = "artists",
+    show_artists: bool = True,
 ) -> None:
+    """`initial_tab`: "artists" or "config", the tab shown first.
+    `show_artists=False` leaves the artists tab out (the Downloader edits them in its own
+    🎨 Artist settings)."""
     global _OPEN_WINDOW
 
     if _OPEN_WINDOW is not None and _OPEN_WINDOW.winfo_exists():
@@ -1033,7 +1038,7 @@ def open_yaml_editor(
     hdr.pack(fill="x", padx=20)
     tk.Label(hdr, text="✦ YAML EDITOR",
              bg=BG, fg=ACCENT, font=FONT_HEAD).pack(side="left")
-    tk.Label(hdr, text="edit artists & config in-app",
+    tk.Label(hdr, text="edit artists & config in-app" if show_artists else "edit the config in-app",
              bg=BG, fg=FG_DIM, font=FONT_SUB).pack(side="left", padx=(10, 0))
     tk.Frame(win, bg=BORDER, height=1).pack(fill="x")
 
@@ -1049,48 +1054,50 @@ def open_yaml_editor(
     nb = ttk.Notebook(win, style="Editor.TNotebook")
     nb.pack(fill="both", expand=True)
 
-    # ── ARTISTS tab ────────────────────────────────────────────────────────
-    artists_outer = tk.Frame(nb, bg=PANEL)
-    nb.add(artists_outer, text="  👤  Artists  ")
+    if show_artists:
+        # ── ARTISTS tab ────────────────────────────────────────────────────────
+        artists_outer = tk.Frame(nb, bg=PANEL)
+        nb.add(artists_outer, text="  👤  Artists  ")
 
-    inner_nb = ttk.Notebook(artists_outer, style="Editor.TNotebook")
-    inner_nb.pack(fill="both", expand=True)
+        inner_nb = ttk.Notebook(artists_outer, style="Editor.TNotebook")
+        inner_nb.pack(fill="both", expand=True)
 
-    art_form_frame = tk.Frame(inner_nb, bg=ENTRY_BG)
-    art_raw_frame  = tk.Frame(inner_nb, bg=ENTRY_BG)
-    inner_nb.add(art_form_frame, text="  Form view  ")
-    inner_nb.add(art_raw_frame,  text="  Raw YAML  ")
+        art_form_frame = tk.Frame(inner_nb, bg=ENTRY_BG)
+        art_raw_frame  = tk.Frame(inner_nb, bg=ENTRY_BG)
+        inner_nb.add(art_form_frame, text="  Form view  ")
+        inner_nb.add(art_raw_frame,  text="  Raw YAML  ")
 
-    artist_editor = ArtistEditor(art_form_frame)
-    artist_editor.pack(fill="both", expand=True)
-    artist_editor.load(catalogue_path)
+        artist_editor = ArtistEditor(art_form_frame)
+        artist_editor.pack(fill="both", expand=True)
+        artist_editor.load(catalogue_path)
 
-    art_raw_editor = RawEditor(art_raw_frame)
-    art_raw_editor.pack(fill="both", expand=True)
-    art_raw_editor.load(catalogue_path)
+        art_raw_editor = RawEditor(art_raw_frame)
+        art_raw_editor.pack(fill="both", expand=True)
+        art_raw_editor.load(catalogue_path)
 
-    def _on_inner_tab(_e: tk.Event) -> None:
-        if inner_nb.index(inner_nb.select()) == 0:
-            artist_editor.load(catalogue_path)
+        def _on_inner_tab(_e: tk.Event) -> None:
+            if inner_nb.index(inner_nb.select()) == 0:
+                artist_editor.load(catalogue_path)
 
-    inner_nb.bind("<<NotebookTabChanged>>", _on_inner_tab)
+        inner_nb.bind("<<NotebookTabChanged>>", _on_inner_tab)
 
-    # Save bar
-    art_save_bar = tk.Frame(artists_outer, bg=PANEL, pady=6)
-    art_save_bar.pack(fill="x", padx=16)
-    art_status = tk.Label(art_save_bar, text="", bg=PANEL, fg=FG_DIM, font=FONT_MONO)
-    art_status.pack(side="left")
+        # Save bar
+        art_save_bar = tk.Frame(artists_outer, bg=PANEL, pady=6)
+        art_save_bar.pack(fill="x", padx=16)
+        art_status = tk.Label(art_save_bar, text="", bg=PANEL, fg=FG_DIM, font=FONT_MONO)
+        art_status.pack(side="left")
 
-    def _save_artists() -> None:
-        tab = inner_nb.index(inner_nb.select())
-        ok = artist_editor.save(catalogue_path) if tab == 0 else art_raw_editor.save(catalogue_path)
-        if ok and on_saved:
-            on_saved("catalogue")
-        art_status.config(text="✓ Saved" if ok else "✗ Save failed",
-                          fg=COLOR_OK if ok else COLOR_FAIL)
+        def _save_artists() -> None:
+            tab = inner_nb.index(inner_nb.select())
+            ok = artist_editor.save(catalogue_path) if tab == 0 else art_raw_editor.save(catalogue_path)
+            if ok and on_saved:
+                on_saved("catalogue")
+            art_status.config(text="✓ Saved" if ok else "✗ Save failed",
+                              fg=COLOR_OK if ok else COLOR_FAIL)
 
-    _btn(art_save_bar, "💾  Save artists.yaml", _save_artists,
-         bg="#2a1a4a", hov="#3a2a6a").pack(side="right")
+        _btn(art_save_bar, "💾  Save artists.yaml", _save_artists,
+             bg="#2a1a4a", hov="#3a2a6a").pack(side="right")
+
 
     # ── CONFIG tab ─────────────────────────────────────────────────────────
     config_outer = tk.Frame(nb, bg=PANEL)
@@ -1127,3 +1134,6 @@ def open_yaml_editor(
 
     _btn(cfg_save_bar, "💾  Save config.yaml", _save_config,
          bg="#1a2a1a", hov="#2a3a2a").pack(side="right")
+
+    if initial_tab == "config" or not show_artists:
+        nb.select(config_outer)

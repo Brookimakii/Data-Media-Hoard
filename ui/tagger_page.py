@@ -4,7 +4,7 @@ ui/tagger_page.py
 Tagger: tag many images at once.
 
     ┌ folder  [Browse] [Load]                                   N images · M selected ┐
-    │ [All] [Untagged] [Tagged] [Needs attention]   search: dog -cat wol*      [↻]    │
+    │ [All] [Untagged] [Tagged] [Needs attention]   search: dog -cat wol* name:miku  [↻]│
     ├──────────────────────────────────────────────┬──────────────────────────────────┤
     │  thumbnail grid (click, Ctrl/Shift+click,    │  TAGS of the selection (click to │
     │  Ctrl+A)  — double-click opens the image     │  remove) · add field with        │
@@ -35,7 +35,7 @@ from tkinter import filedialog
 
 from PIL import Image, ImageTk
 
-from core import ai_tagger, tagger_data as td, tagger_settings, tagging
+from core import ai_tagger, name_search, tagger_data as td, tagger_settings, tagging
 from core.catalogue import load_config
 from core.dupes_meta import View, fit_scale
 from core.file_db import get_db
@@ -43,11 +43,12 @@ from core.tag_store import TagStore
 from ui import back_stack
 from ui.artists_page import _Button, _caption, _entry
 from ui.autocomplete import Autocomplete
+from ui.tagger_autotag_dialog import AutoTagPlan, open_autotag
 from ui.canvas_list import CanvasList
 from ui.dupes_compare import _Pane
 from ui.tags_page import TYPE_COLOR
 from ui.theme import (
-    ACCENT, BORDER, COLOR_FAIL, COLOR_OK, ENTRY_BG, FG, FG_DIM, FONT_BTN, FONT_SUB, PANEL, SEL_BG,
+    ACCENT, BORDER, COLOR_FAIL, COLOR_OK, ENTRY_BG, FG, FG_DIM, FONT_BTN, FONT_SUB, PANEL, SEL_BG, style_scale,
 )
 
 _UI = FONT_BTN[0]
@@ -151,6 +152,7 @@ class TaggerPage(tk.Frame):
         self._vview = View()
         self._ticks = 0
         self._download_msg = ""
+        self._auto: dict | None = None          # running "Auto-tag" job (see _auto_tag)
         self._model_sig: tuple | None = None
         self._use_model(tagger_settings.load())
 
@@ -195,8 +197,8 @@ class TaggerPage(tk.Frame):
             b.pack(side="left", padx=(0, 6))
             b.bind("<Button-1>", lambda _e, k=key: self._set_filter(k))
             self._filter_btns[key] = b
-        tk.Label(bar, text="Search", bg=PANEL, fg=FG_DIM, font=FONT_SUB).pack(side="left",
-                                                                            padx=(10, 6))
+        tk.Label(bar, text="Search  tags or file name · name:word = name only", bg=PANEL, fg=FG_DIM, font=FONT_SUB
+                 ).pack(side="left", padx=(10, 6))
         self._v_query = tk.StringVar()
         q = _entry(bar, self._v_query)
         q.pack(side="left", fill="x", expand=True, ipady=4)
@@ -206,11 +208,15 @@ class TaggerPage(tk.Frame):
 
         body = tk.Frame(self, bg=PANEL)
         body.pack(fill="both", expand=True, padx=20, pady=(0, 6))
-        self._stage = tk.Frame(body, bg=PANEL)
-        self._stage.pack(side="left", fill="both", expand=True)
+        # The side panel is packed first and keeps its width whatever the viewer asks for:
+        # an enlarged image must never push it aside. The stage takes what is left over and
+        # does not size itself to its content (so a big image cannot widen it either).
         side = tk.Frame(body, bg=PANEL, width=_PANEL_W)
         side.pack(side="right", fill="y", padx=(14, 0))
         side.pack_propagate(False)
+        self._stage = tk.Frame(body, bg=PANEL, width=1, height=1)
+        self._stage.pack_propagate(False)
+        self._stage.pack(side="left", fill="both", expand=True)
         self._build_grid()
         self._build_viewer()
         self._build_panel(side)
@@ -250,65 +256,75 @@ class TaggerPage(tk.Frame):
                                  anchor="w", justify="left")
         self._p_title.pack(fill="x")
         self._p_title.bind("<Configure>", lambda e: self._p_title.config(wraplength=e.width))
-        self._btn_enlarge = _Button(side, "🔍  Enlarge  (Space)", self._enlarge)
-        self._btn_enlarge.pack(fill="x", pady=(6, 0))
+        top_btns = tk.Frame(side, bg=PANEL)
+        top_btns.pack(fill="x", pady=(6, 0))
+        top_btns.columnconfigure(0, weight=1, uniform="b")
+        top_btns.columnconfigure(1, weight=1, uniform="b")
+        self._btn_enlarge = _Button(top_btns, "🔍  Enlarge", self._enlarge)
+        self._btn_enlarge.grid(row=0, column=0, sticky="ew", padx=(0, 3))
+        self._btn_import = _Button(top_btns, "🔗  Import tags…", self._import_tags)
+        self._btn_import.grid(row=0, column=1, sticky="ew", padx=(3, 0))
 
-        _caption(side, "TAGS  (click one to remove it)").pack(fill="x", pady=(10, 2))
-        self._chips = _Chips(side, self._remove_tag, height=7)
+        _caption(side, "TAGS  (click to remove · add several with commas)").pack(fill="x", pady=(6, 2))
+        self._chips = _Chips(side, self._remove_tag, height=3)
         self._chips.pack(fill="x")
 
         self._v_add = tk.StringVar()
         row = tk.Frame(side, bg=PANEL)
-        row.pack(fill="x", pady=(8, 0))
+        row.pack(fill="x", pady=(4, 0))
         self._e_add = _entry(row, self._v_add)
         self._e_add.pack(side="left", fill="x", expand=True, ipady=4)
         _Button(row, "Add", self._add_typed, "primary").pack(side="left", padx=(6, 0))
         self._complete = Autocomplete(self._e_add, self._suggest_names, TYPE_COLOR)
         self._e_add.bind("<Return>", lambda _e: self._add_typed(), add="+")
-        tk.Label(side, text="Several at once: dog, wolf, blue_sky", bg=PANEL, fg=FG_DIM,
-                 font=FONT_SUB, anchor="w").pack(fill="x")
 
         self._issues = tk.Label(side, text="", bg=PANEL, fg=_AMBER, font=FONT_SUB, anchor="w",
                                 justify="left")
-        self._issues.pack(fill="x", pady=(8, 0))
+        self._issues.pack(fill="x", pady=(2, 0))
         self._issues.bind("<Configure>", lambda e: self._issues.config(wraplength=e.width))
         self._btn_fix = _Button(side, "Fix tags (synonyms, implications)", self._fix)
 
-        tk.Frame(side, bg=BORDER, height=1).pack(fill="x", pady=12)
+        tk.Frame(side, bg=BORDER, height=1).pack(fill="x", pady=6)
         self._ai_caption = _caption(side, "")
         self._ai_caption.pack(fill="x", pady=(0, 2))
         ctl = tk.Frame(side, bg=PANEL)
         ctl.pack(fill="x")
         self._btn_ai = _Button(ctl, "✨  Analyse", self._analyse)
         self._btn_ai.pack(side="left")
+        self._btn_auto = _Button(ctl, "⚡  Auto-tag…", self._auto_tag)
+        self._btn_auto.pack(side="left", padx=(6, 0))
         self._btn_all = _Button(ctl, "Accept all", self._accept_all)
         self._btn_all.pack(side="right")
         thr = tk.Frame(side, bg=PANEL)
-        thr.pack(fill="x", pady=(6, 0))
+        thr.pack(fill="x", pady=(2, 0))
         tk.Label(thr, text="Confidence ≥", bg=PANEL, fg=FG_DIM, font=FONT_SUB).pack(side="left")
         self._v_thr = tk.DoubleVar(value=50)
-        tk.Scale(thr, from_=20, to=95, orient="horizontal", variable=self._v_thr, showvalue=True,
-                 bg=PANEL, fg=FG, troughcolor=ENTRY_BG, highlightthickness=0, bd=0, length=150,
-                 command=lambda _v: self._schedule_panel()).pack(side="left", padx=(6, 0))
+        thr_scale = tk.Scale(thr, from_=20, to=95, orient="horizontal", variable=self._v_thr,
+                             showvalue=True, fg=FG, command=lambda _v: self._schedule_panel())
+        style_scale(thr_scale, length=130)
+        thr_scale.config(sliderlength=20, width=12)
+        thr_scale.pack(side="left", padx=(6, 0))
         self._v_known = tk.BooleanVar(value=False)
-        tk.Checkbutton(side, text="Only tags from the Tags page", variable=self._v_known,
+        tk.Checkbutton(side, text="Only tags from the Tags page", variable=self._v_known, pady=0,
                        bg=PANEL, fg=FG, selectcolor=ENTRY_BG, activebackground=PANEL,
                        activeforeground=ACCENT, font=FONT_SUB, anchor="w",
                        command=self._schedule_panel).pack(fill="x")
         self._ai_status = tk.Label(side, text="", bg=PANEL, fg=FG_DIM, font=FONT_SUB,
                                    anchor="w", justify="left")
-        self._ai_status.pack(fill="x", pady=(4, 2))
+        self._ai_status.pack(fill="x", pady=(0, 2))
         self._ai_status.bind("<Configure>", lambda e: self._ai_status.config(wraplength=e.width))
-        self._props = _Chips(side, self._accept_one, height=8)
-        self._props.pack(fill="x")
-        self._proposals: dict[str, td.Proposal] = {}
-
+        # The footer is packed first so Undo always stays visible; the suggestions take all
+        # the height that is left (their own request is small), instead of being cut to one
+        # line when the panel is crowded.
         foot = tk.Frame(side, bg=PANEL)
         foot.pack(side="bottom", fill="x", pady=(8, 0))
         self._btn_undo = _Button(foot, "↶  Undo", self._do_undo)
         self._btn_undo.pack(side="left")
         self._undo_lbl = tk.Label(foot, text="", bg=PANEL, fg=FG_DIM, font=FONT_SUB, anchor="w")
         self._undo_lbl.pack(side="left", padx=8)
+        self._props = _Chips(side, self._accept_one, height=4)
+        self._props.pack(fill="both", expand=True)
+        self._proposals: dict[str, td.Proposal] = {}
 
     # ══ Screens and keys ══════════════════════════════════════════════════════
 
@@ -396,13 +412,15 @@ class TaggerPage(tk.Frame):
 
         def work() -> None:
             try:
-                paths = td.scan_folder(folder)
-                out.put((paths, td.load_tags(self._db, self._base, paths), None))
+                stats: dict = {}
+                paths = td.scan_folder(folder, td.dnu_filter(self._db, self._base), stats)
+                out.put((paths, td.load_tags(self._db, self._base, paths), None, stats))
             except Exception as e:
-                out.put(([], {}, str(e)))
+                out.put(([], {}, str(e), {}))
         threading.Thread(target=work, name="tagger-load", daemon=True).start()
 
-    def _loaded(self, paths: list[Path], tags: dict[Path, list[str]], error: str | None) -> None:
+    def _loaded(self, paths: list[Path], tags: dict[Path, list[str]], error: str | None,
+                stats: dict | None = None) -> None:
         self._loading = None
         if error:
             self._say(f"Could not read the folder: {error}", error=True)
@@ -414,7 +432,9 @@ class TaggerPage(tk.Frame):
         self._canon.clear()
         self._closure.clear()
         self._apply_filter(reset=True)
-        self._say(f"{len(paths)} image(s) loaded." if paths else "No images in that folder.")
+        hidden = (stats or {}).get("skipped", 0)
+        note = f" ({hidden} left out: marked do-not-upload)" if hidden else ""
+        self._say((f"{len(paths)} image(s) loaded." if paths else "No images in that folder.") + note)
 
     def _set_filter(self, key: str) -> None:
         self._v_filter.set(key)
@@ -440,7 +460,9 @@ class TaggerPage(tk.Frame):
 
     def _apply_filter(self, reset: bool = False) -> None:
         mode = self._v_filter.get()
-        inc, exc = td.parse_query(self._v_query.get())
+        tag_text, name_text = name_search.split_tagger_query(self._v_query.get())
+        inc, exc = td.parse_query(tag_text)
+        n_inc, n_exc = name_search.parse(name_text)          # name:miku  -name:sketch
         keep: list[Path] = []
         for p in self._paths:
             tags = self._tags.get(p, [])
@@ -450,7 +472,16 @@ class TaggerPage(tk.Frame):
                 continue
             if mode == "attention" and not self._issues_of(tags):
                 continue
-            if (inc or exc) and not td.matches(tags, inc, exc):
+            # a plain word matches a tag OR the file name; "-word" must match neither
+            if inc or exc:
+                full = str(p)
+                if not all(td.matches(tags, [w], []) or name_search.matches(full, [w], [])
+                           for w in inc):
+                    continue
+                if any(td.matches(tags, [], [w]) is False or not name_search.matches(full, [], [w])
+                       for w in exc):
+                    continue
+            if (n_inc or n_exc) and not name_search.matches(str(p), n_inc, n_exc):
                 continue
             keep.append(p)
         selected = {self._view[i] for i in self._sel.items if i < len(self._view)}
@@ -599,6 +630,31 @@ class TaggerPage(tk.Frame):
         self._focus(sel[0])
         self._show("viewer")
 
+    def _import_tags(self) -> None:
+        """Get tags from the image's source post (core/tag_import.py) and add the ticked ones
+        to every selected image."""
+        paths = self._selected_paths() or ([self._viewing] if self._viewing else [])
+        if not paths:
+            self._say("Select an image first.")
+            return
+        from core.upload_data import derive_source_url
+        from ui.tag_import_dialog import open_tag_import
+        first = paths[0]
+        try:
+            from core.dupe_flags import DupeFlags
+            url = DupeFlags(self._db.connection).own_source(str(first)) \
+                or derive_source_url(first, self._base)
+        except Exception:                                # no source known: ask for the address
+            url = ""
+        have = set(self._tags.get(first, []))
+        for p in paths[1:]:
+            have &= set(self._tags.get(p, []))           # only what ALL of them already have
+
+        def add(tags: list[str]) -> None:
+            self._edit(paths, add=tags, label=f"imported {len(tags)} tags")
+
+        open_tag_import(self, first.name, url, first, have, add)
+
     def _open(self, path: Path) -> None:
         """Double-click: select this image alone and open it, stepping through the grid."""
         i = self._index.get(path)
@@ -623,7 +679,10 @@ class TaggerPage(tk.Frame):
 
     def _update_viewer_tags(self) -> None:
         tags = self._tags.get(self._viewing, []) if self._viewing else []
-        self._v_tags.config(text=("Tags: " + ", ".join(tags)) if tags else "No tags yet.")
+        # wrap at the stage width BEFORE the label is measured: a long tag list on one line
+        # would ask for a huge width and squeeze the side panel
+        self._v_tags.config(wraplength=max(200, self._stage.winfo_width() - 20),
+                            text=("Tags: " + ", ".join(tags)) if tags else "No tags yet.")
 
     def _to_grid(self) -> None:
         self._show("grid")
@@ -787,6 +846,116 @@ class TaggerPage(tk.Frame):
             group += self._write(list(prop.paths), add=[tag])
         self._finish_edit(group, f"accepted {len(self._proposals)} suggestions")
 
+    # ── Auto-tag: AI on many images, each tagged by itself ─────────────────────
+
+    def _auto_tag(self) -> None:
+        if self._auto is not None:                       # the button reads "Stop" while it runs
+            self._auto["cancel"] = True
+            self._ai.cancel()
+            self._btn_auto.config(text="Stopping…")
+            return
+        if self._ai.busy:
+            self._say("The AI is busy, try again in a moment.")
+            return
+        if not ai_tagger.installed(self._spec):
+            self._say("The AI model is not ready: press Analyse to download it, or check ⚙ settings.",
+                      error=True)
+            return
+        if not self._view:
+            self._say("No images to tag.")
+            return
+        sel, shown = self._selected_paths(), list(self._view)
+
+        def untagged(ps: list[Path]) -> int:
+            return sum(1 for p in ps if not self._tags.get(p))
+
+        open_autotag(self, len(sel), len(shown),
+                     {"selected": untagged(sel), "shown": untagged(shown)},
+                     self._v_thr.get() / 100.0, self._v_known.get(), self._spec.title,
+                     self._auto_start)
+
+    def _auto_start(self, plan: AutoTagPlan) -> None:
+        paths = self._selected_paths() if plan.scope == "selected" else list(self._view)
+        if plan.only_untagged:
+            paths = [p for p in paths if not self._tags.get(p)]
+        if not paths:
+            self._say("Nothing to tag: no image matches those choices.")
+            return
+        self._auto = {"plan": plan, "paths": paths, "cancel": False, "applying": False,
+                      "idle": 0, "error": ""}
+        if not self._ai.score(paths):
+            self._auto = None
+            self._say("The AI is busy, try again in a moment.")
+            return
+        self._btn_auto.config(text="■  Stop")
+        self._ai_status.config(text=f"Auto-tag: loading the model… ({len(paths)} images)", fg=FG_DIM)
+
+    def _auto_reset(self, message: str = "", error: bool = False) -> None:
+        self._auto = None
+        self._btn_auto.config(text="⚡  Auto-tag…")
+        if message:
+            self._say(message, error=error)
+            self._ai_status.config(text="", fg=FG_DIM)
+
+    def _auto_scored(self) -> None:
+        """Analysis finished: work out each image's own tags, then write them in small chunks
+        (the window stays alive) as ONE undo step."""
+        a = self._auto
+        if a is None:
+            return
+        if a["cancel"]:
+            self._auto_reset("Auto-tag stopped. Analysed images are remembered; nothing was tagged.")
+            return
+        plan: AutoTagPlan = a["plan"]
+        todo: list[tuple[Path, list[str]]] = []
+        for p in a["paths"]:
+            sc = self._scores.get(p) or self._ai_cache.get(p)
+            if not sc:
+                continue
+            sug = ai_tagger.suggest(sc, self._store, self._tags.get(p, []), plan.threshold,
+                                    plan.only_known)
+            if sug:
+                todo.append((p, [x.tag for x in sug]))
+        a.update(applying=True, todo=todo, at=0, edits=[], total=len(a["paths"]))
+        self._auto_write()
+
+    def _auto_write(self) -> None:
+        a = self._auto
+        if a is None:
+            return
+        todo, at = a["todo"], a["at"]
+        stop = a["cancel"]
+        for p, tags in todo[at:at + 20]:
+            a["edits"] += self._write([p], add=tags)
+        a["at"] = at + 20
+        if a["at"] < len(todo) and not stop:
+            self._ai_status.config(text=f"Auto-tag: writing {a['at']}/{len(todo)}…", fg=FG_DIM)
+            self.after(10, self._auto_write)
+            return
+        edits = a["edits"]
+        added = sum(max(0, len(e.after) - len(e.before)) for e in edits)
+        total = a["total"]
+        self._auto_reset()
+        self._ai_status.config(text="", fg=FG_DIM)
+        if not edits:
+            self._say(f"Auto-tag: nothing to add to {total} image(s) at this confidence.")
+            return
+        self._finish_edit(edits, f"auto-tagged, {added} tags")
+        if stop:
+            self._say(f"Stopped early: {len({e.path for e in edits})} image(s) tagged ({added} tags). "
+                      "Undo reverts them.")
+
+    def _auto_tick(self, events_seen: bool) -> None:
+        """Called every poll: notice a job that ended without a result (model failed to load)."""
+        a = self._auto
+        if a is None or a["applying"] or self._ai.busy or events_seen:
+            if a is not None:
+                a["idle"] = 0
+            return
+        a["idle"] += 1
+        if a["idle"] >= 3:                              # busy is off and nothing else is coming
+            self._auto_reset(a["error"] or "Auto-tag could not run.", error=True)
+
     # ══ Editing ═══════════════════════════════════════════════════════════════
 
     def _write(self, paths: list[Path], add: list[str] = (), remove: list[str] = ()
@@ -877,7 +1046,8 @@ class TaggerPage(tk.Frame):
                 i = self._index.get(path)
                 if i is not None:
                     self._grid.redraw_row(i // self._per_row)
-        for ev in self._ai.poll():
+        events = self._ai.poll()
+        for ev in events:
             if ev.kind == "download":
                 mb = ev.done / 1e6
                 tot = f" / {ev.total / 1e6:.0f}" if ev.total else ""
@@ -887,13 +1057,20 @@ class TaggerPage(tk.Frame):
                 self._say("AI model ready. Select images and press Analyse.")
                 self._schedule_panel()
             elif ev.kind == "progress":
-                self._ai_status.config(text=f"Analysing {ev.done}/{ev.total}…", fg=FG_DIM)
+                what = "Auto-tag: analysing" if self._auto is not None else "Analysing"
+                self._ai_status.config(text=f"{what} {ev.done}/{ev.total}…", fg=FG_DIM)
             elif ev.kind == "scored":
-                self._say(f"Analysed {ev.done} image(s).")
+                if self._auto is not None and not self._auto["applying"]:
+                    self._auto_scored()
+                else:
+                    self._say(f"Analysed {ev.done} image(s).")
                 self._schedule_panel()
             elif ev.kind == "error":
                 self._ai_status.config(text=ev.message, fg=COLOR_FAIL)
                 self._download_msg = ev.message
+                if self._auto is not None:
+                    self._auto["error"] = ev.message
+        self._auto_tick(bool(events))
         self.after(_POLL_MS, self._poll)
 
 

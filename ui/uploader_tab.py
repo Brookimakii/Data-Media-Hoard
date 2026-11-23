@@ -400,12 +400,12 @@ def build_uploader(parent: tk.Frame) -> None:
         ).pack(side="left", padx=(0, 16))
 
     # Source (URL)
-    tk.Label(form, text="SOURCE  (url)", bg=PANEL, fg=ACCENT2,
-             font=FONT_BOLD, anchor="w").pack(fill="x")
+    tk.Label(form, text="SOURCES  (one url per line; extra lines come from discarded duplicates)",
+             bg=PANEL, fg=ACCENT2, font=FONT_BOLD, anchor="w").pack(fill="x")
     src_border = tk.Frame(form, bg=BORDER, padx=1, pady=1)
     src_border.pack(fill="x", pady=(2, 10))
-    src_entry = tk.Entry(src_border, bg=ENTRY_BG, fg=FG,
-                         insertbackground=ACCENT, relief="flat", font=FONT_BODY)
+    src_entry = tk.Text(src_border, bg=ENTRY_BG, fg=FG, height=3, wrap="none",
+                        insertbackground=ACCENT, relief="flat", font=FONT_BODY)
     src_entry.pack(fill="x", padx=4, pady=4)
 
     # Description (caption fetched from source)
@@ -460,7 +460,7 @@ def build_uploader(parent: tk.Frame) -> None:
         tags_text.delete("1.0", "end")
         char_picker.clear()
         copy_picker.clear()
-        src_entry.delete(0, "end")
+        src_entry.delete("1.0", "end")
         desc_text.delete("1.0", "end")
         rating_var.set("Safe")
         status_lbl.config(text="", fg=FG_DIM)
@@ -500,8 +500,13 @@ def build_uploader(parent: tk.Frame) -> None:
 
         # Source URL
         src = derive_source_url(img_path, base_path[0])
-        src_entry.delete(0, "end")
-        src_entry.insert(0, src)
+        extra = _discarded_sources(img_path)
+        lines = list(dict.fromkeys(s for s in [src, *extra] if s))
+        src_entry.delete("1.0", "end")
+        src_entry.insert("end", "\n".join(lines))
+        if extra and not status_lbl.cget("text"):         # don't hide a "no tag file" warning
+            status_lbl.config(
+                text=f"{len(extra)} source(s) added from discarded duplicates.", fg=FG_DIM)
 
         # Description — check sidecar first, then fetch from URL; always in background
         # Prefer gallery-dl sidecar metadata if present (fast, no network)
@@ -537,6 +542,17 @@ def build_uploader(parent: tk.Frame) -> None:
 
         for btn in (upload_btn, skip_btn, dnu_btn):
             btn.config(state="normal")
+
+    def _discarded_sources(img_path: Path) -> list[str]:
+        """Sources of the duplicates thrown away in favour of this file (Duplicates page)."""
+        db = get_db()
+        if db is None:
+            return []
+        try:
+            return DupeFlags(db.connection).sources_for(str(img_path))
+        except Exception as e:                           # never block uploading on this
+            print(f"[uploader] discarded sources unavailable: {e}")
+            return []
 
     def _load_preview(img_path: Path) -> None:
         try:
@@ -594,7 +610,8 @@ def build_uploader(parent: tk.Frame) -> None:
         img_path    = queue[queue_index[0]]
         tags        = _collect_tags()
         rating_code = rating_label_to_code(rating_var.get())
-        source      = src_entry.get().strip()
+        source      = "\n".join(
+            ln.strip() for ln in src_entry.get("1.0", "end").splitlines() if ln.strip())
         description = desc_text.get("1.0", "end").strip()
 
         # Persist any newly added tags to the catalogues

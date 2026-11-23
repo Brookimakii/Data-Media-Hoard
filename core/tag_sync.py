@@ -263,11 +263,16 @@ class TagSync:
 
         # read back
         have_a, have_i = client.list_aliases(name), client.list_implications(name)
-        missing = ([f"synonym {s}" for s in local["aliases"] if s not in have_a] +
-                   [f"implication {i}" for i in local["implies"] if i not in have_i])
+        asked = set(client.requested)                       # waiting for a moderator
+        missing = ([f"synonym {s}" for s in local["aliases"]
+                    if s not in have_a and f"create alias {s} -> {name}" not in asked] +
+                   [f"implication {i}" for i in local["implies"]
+                    if i not in have_i and f"create implication {name} -> {i}" not in asked])
         if missing:
             raise BooruError("The server did not keep: " + ", ".join(missing) + ".")
-        return rid, ""
+        note = (f"{len(asked)} change(s) sent as bulk update request(s): they take effect "
+                "once approved on the server." if asked else "")
+        return rid, note
 
     @staticmethod
     def _delete(client: BooruClient, pushed: dict | None) -> tuple[int | None, str]:

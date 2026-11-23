@@ -140,6 +140,7 @@ class Shell:
     def _build_header(self) -> None:
         bar = tk.Frame(self.root, bg=BG)
         bar.pack(fill="x")
+        self._header_bar = bar
 
         self._burger = tk.Label(bar, text="☰", bg=BG, fg=FG, cursor="hand2",
                                 font=(_UI, 20), padx=18, pady=8)
@@ -164,6 +165,9 @@ class Shell:
         self._gear.bind("<Enter>", lambda _e: self._gear.config(fg=ACCENT))
         self._gear.bind("<Leave>", lambda _e: self._gear.config(fg=FG))
         self._settings_win: tk.Toplevel | None = None
+        self._settings_key: str = ""
+        self._settings_guard = None               # can_close() of the open dialog, if any
+        self._tool_btns: list[tk.Label] = []      # extra header buttons of the current module
 
         tk.Frame(self.root, bg=BORDER, height=1).pack(fill="x")
 
@@ -174,38 +178,89 @@ class Shell:
             return None
         return find_sub(self.route[1], self.route[2]).settings
 
-    def _update_settings_button(self) -> None:
-        if self._current_settings() is not None:
-            if not self._gear.winfo_manager():
-                self._gear.pack(side="right", before=self._brand)
-        else:
-            self._gear.pack_forget()
+    def _current_tools(self):
+        """Extra header buttons (HeaderTool) of the module on screen."""
+        if self.route[0] != "sub":
+            return ()
+        return find_sub(self.route[1], self.route[2]).tools
 
-    def open_settings(self) -> None:
-        build = self._current_settings()
+    def _update_settings_button(self) -> None:
+        # Far right: ⚙, then the module's own tools, then the brand label.
+        self._gear.pack_forget()
+        for b in self._tool_btns:
+            b.destroy()
+        self._tool_btns = []
+        if self._current_settings() is not None:
+            self._gear.pack(side="right", before=self._brand)
+        for tool in self._current_tools():
+            b = tk.Label(self._header_bar, text=f"{tool.icon}  {tool.title}", bg=BG, fg=FG,
+                         cursor="hand2", font=(_UI, 11), padx=12, pady=8)
+            b.bind("<Button-1>", lambda _e, t=tool: self.open_settings(
+                t.builder, t.key, f"{t.icon}  {t.title}", t.size))
+            b.bind("<Enter>", lambda _e, w=b: w.config(fg=ACCENT))
+            b.bind("<Leave>", lambda _e, w=b: w.config(fg=FG))
+            b.pack(side="right", before=self._brand)
+            self._tool_btns.append(b)
+
+    def _close_settings(self) -> bool:
+        """Close the open dialog, unless its body objects (unsaved changes). True if closed."""
+        win = self._settings_win
+        if win is None or not win.winfo_exists():
+            return True
+        guard = self._settings_guard
+        if guard is not None:
+            try:
+                if not guard():
+                    return False
+            except Exception:                        # a broken guard must not trap the user
+                pass
+        self._settings_guard = None
+        win.destroy()
+        return True
+
+    def open_settings(self, build=None, key: str = "settings", title: str = "",
+                      size: tuple[int, int] | None = None) -> None:
+        """Open a dialog on top of the module. Without arguments: its ⚙ settings.
+        `build(body)` may return a `can_close() -> bool` callable."""
+        if build is None:
+            build = self._current_settings()
         if build is None:
             return
         if self._settings_win is not None and self._settings_win.winfo_exists():
-            self._settings_win.lift()
-            self._settings_win.focus_force()
-            return
+            if self._settings_key == key:            # already open: bring it forward
+                self._settings_win.lift()
+                self._settings_win.focus_force()
+                return
+            if not self._close_settings():           # another dialog: replace it, if allowed
+                return
 
         sub = find_sub(self.route[1], self.route[2])
+        heading = title or f"{sub.icon}  {sub.title} settings"
         win = tk.Toplevel(self.root)
         self._settings_win = win
-        win.title(f"{sub.title} — Settings")
+        self._settings_key = key
+        win.title(f"{sub.title} — {title.split('  ', 1)[-1] if title else 'Settings'}")
         win.configure(bg=PANEL)
         win.transient(self.root)
         win.minsize(420, 200)
+        win.protocol("WM_DELETE_WINDOW", self._close_settings)
+        self._settings_guard = None
+        if size:
+            sw, sh = size
+            sw = min(sw, max(600, self.root.winfo_screenwidth() - 80))
+            sh = min(sh, max(400, self.root.winfo_screenheight() - 120))
+            win.geometry(f"{sw}x{sh}")
+            win.minsize(min(sw, 760), min(sh, 520))
 
-        tk.Label(win, text=f"{sub.icon}  {sub.title} settings", bg=PANEL, fg=FG,
+        tk.Label(win, text=heading, bg=PANEL, fg=FG,
                  font=(_UI, 14, "bold"), anchor="w").pack(fill="x", padx=24, pady=(20, 10))
         tk.Frame(win, bg=BORDER, height=1).pack(fill="x")
 
         body = tk.Frame(win, bg=PANEL)
         body.pack(fill="both", expand=True, padx=24, pady=18)
         try:
-            build(body)
+            result = build(body)
+            self._settings_guard = result if callable(result) else None
         except Exception as exc:        # a broken settings page must not crash the app
             for w in body.winfo_children():
                 w.destroy()
@@ -219,10 +274,10 @@ class Shell:
         close = tk.Label(foot, text="Close", bg=BTN_BG, fg=BTN_FG, font=FONT_BTN,
                          padx=18, pady=6, cursor="hand2")
         close.pack(side="right")
-        close.bind("<Button-1>", lambda _e: win.destroy())
+        close.bind("<Button-1>", lambda _e: self._close_settings())
         close.bind("<Enter>", lambda _e: close.config(bg=BTN_HOV))
         close.bind("<Leave>", lambda _e: close.config(bg=BTN_BG))
-        win.bind("<Escape>", lambda _e: win.destroy())
+        win.bind("<Escape>", lambda e: self._close_settings() if e.widget is win else None)
 
         # Centre over the main window, then take focus
         win.update_idletasks()

@@ -86,8 +86,15 @@ def _items(data: Any, key: str) -> list[dict[str, Any]]:
     return [x for x in data if isinstance(x, dict)] if isinstance(data, list) else []
 
 
+def _html_gist(text: str) -> str:
+    """An HTML error page -> its <title> (or "an HTML page"), never the markup."""
+    m = re.search(r"<title[^>]*>(.*?)</title>", text, re.S | re.I)
+    title = re.sub(r"\s+", " ", m.group(1)).strip() if m else ""
+    return f"HTML page: {title[:80]}" if title else "an HTML page instead of JSON"
+
+
 def _error_text(resp: requests.Response) -> str:
-    """Best short explanation from an error response."""
+    """Best short explanation from an error response: status, which request, and why."""
     try:
         data = resp.json()
     except ValueError:
@@ -99,8 +106,15 @@ def _error_text(resp: requests.Response) -> str:
                 msg = data[key] if isinstance(data[key], str) else str(data[key])
                 break
     if not msg:
-        msg = (resp.text or "").strip().replace("\n", " ")
-    return f"HTTP {resp.status_code}: {msg[:200]}" if msg else f"HTTP {resp.status_code}"
+        raw = (resp.text or "").strip()
+        msg = _html_gist(raw) if raw[:200].lstrip().lower().startswith(("<!doctype", "<html")) \
+            else raw.replace("\n", " ")
+    req = getattr(resp, "request", None)
+    where = ""
+    if req is not None and getattr(req, "method", None):
+        path = (getattr(req, "path_url", "") or "").split("?")[0]
+        where = f" ({req.method} {path})"
+    return f"HTTP {resp.status_code}{where}: {msg[:200]}" if msg else f"HTTP {resp.status_code}{where}"
 
 
 class BooruClient:
@@ -111,6 +125,7 @@ class BooruClient:
         self._session = session or requests.Session()
         self._timeout = timeout
         self._sleep = sleep
+        self.requested: list[str] = []      # relations sent as bulk update requests (need approval)
 
     # ── Low level ─────────────────────────────────────────────────────────────
 
@@ -251,12 +266,33 @@ class BooruClient:
                 if str(r.get("status", "active")).split(":")[0] in _LIVE and "id" in r}
 
     def create_alias(self, synonym: str, name: str) -> None:
-        self._check(self._request("POST", "/tag_aliases.json", json={
-            "tag_alias": {"antecedent_name": synonym, "consequent_name": name}}), (200, 201))
+        self._create_relation("alias", "/tag_aliases.json", "tag_alias", synonym, name)
 
     def create_implication(self, name: str, implied: str) -> None:
-        self._check(self._request("POST", "/tag_implications.json", json={
-            "tag_implication": {"antecedent_name": name, "consequent_name": implied}}), (200, 201))
+        self._create_relation("implication", "/tag_implications.json", "tag_implication",
+                              name, implied)
+
+    def _create_relation(self, kind: str, path: str, key: str, a: str, b: str) -> None:
+        """Create an alias / implication a -> b. Danbooru-style servers have no direct route
+        for it (404): there it goes through a bulk update request that a moderator approves."""
+        try:
+            self._check(self._request("POST", path, json={
+                key: {"antecedent_name": a, "consequent_name": b}}), (200, 201))
+            return
+        except BooruError as e:
+            if e.status != 404:
+                raise
+        script = f"create {kind} {a} -> {b}"
+        resp = self._request("POST", "/bulk_update_requests.json", json={
+            "bulk_update_request": {"script": script, "title": script,
+                                    "reason": "Sent from Booru Manager"}})
+        if resp.status_code == 404:
+            raise BooruError(
+                f"This server cannot create the {kind} {a} -> {b}: POST {path} and "
+                "POST /bulk_update_requests.json both answer 404. Create it on the server "
+                f"by hand ({script}).", 404)
+        self._check(resp, (200, 201))
+        self.requested.append(script)
 
     def delete_alias(self, alias_id: int) -> None:
         resp = self._request("DELETE", f"/tag_aliases/{alias_id}.json")

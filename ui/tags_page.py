@@ -201,7 +201,7 @@ class TagsPage(tk.Frame):
         if failed:
             self._btn_retry_all.config(text=f"⟳  Retry {failed} failed")
             if not self._btn_retry_all.winfo_ismapped():
-                self._btn_retry_all.pack(side="right", padx=(0, 8))
+                self._btn_retry_all.pack(side="left")
         else:
             self._btn_retry_all.pack_forget()
 
@@ -209,6 +209,19 @@ class TagsPage(tk.Frame):
         if self._sync is not None and self._sync.retry_failed():
             self._say("Retrying failed pushes…")
         self._refresh_list()
+        self._update_sync_ui()
+
+    def _update_one(self) -> None:
+        """Send this tag to the server now (only this one)."""
+        if self._sync is None or self._selected is None:
+            return
+        if not self._sync.settings().configured:
+            self._say("Set the server URL, username and API key in the ⚙ settings first.",
+                      error=True)
+            return
+        self._sync.update(self._selected)
+        self._say("Updating this tag on the server…")
+        self._render_sync_status(self._store.get(self._selected))
         self._update_sync_ui()
 
     def _retry_one(self) -> None:
@@ -232,6 +245,10 @@ class TagsPage(tk.Frame):
                 bad = [r for r in done if not r.ok]
                 if bad:
                     self._say(f"Push failed: {bad[-1].message}", error=True)
+                else:
+                    mine = [r for r in done if r.tag_id == self._selected and r.message]
+                    if mine and self._view_name == "detail":
+                        self._say(mine[-1].message)
             elif self._sync.syncing_ids() != self._last_busy:
                 self._refresh_list()
             self._last_busy = self._sync.syncing_ids()
@@ -273,13 +290,8 @@ class TagsPage(tk.Frame):
         bar = tk.Frame(view, bg=PANEL)
         bar.pack(side="top", fill="x", padx=24, pady=(18, 8))
 
-        box = tk.Frame(bar, bg=ENTRY_BG, highlightthickness=1, highlightbackground=BORDER)
-        box.pack(side="left")
-        tk.Label(box, text="🔍", bg=ENTRY_BG, fg=FG_DIM, font=(_UI, 10)).pack(side="left", padx=(8, 0))
-        tk.Entry(box, textvariable=self._q, width=26, bg=ENTRY_BG, fg=FG, insertbackground=FG,
-                 relief="flat", font=(_UI, 10)).pack(side="left", padx=6, pady=6)
-
-        self._btn_retry_all = _Button(bar, "", self._retry_all, "danger")   # shown only when needed
+        # Buttons first, search box last: it takes what is left and shrinks in a narrow window
+        # instead of running into them.
         _Button(bar, "＋  Add tag", self._add, "primary").pack(side="right")
         self._btn_fetch = _Button(bar, "⇩  Fetch", self._fetch)
         self._btn_fetch.pack(side="right", padx=(0, 8))
@@ -288,9 +300,20 @@ class TagsPage(tk.Frame):
         self._btn_undo = _Button(bar, "↶ Undo", self._undo)
         self._btn_undo.pack(side="right", padx=(0, 8))
 
-        # Sort
-        sort = tk.Frame(bar, bg=PANEL)
-        sort.pack(side="right", padx=(0, 16))
+        box = tk.Frame(bar, bg=ENTRY_BG, highlightthickness=1, highlightbackground=BORDER)
+        box.pack(side="left", fill="x", expand=True, padx=(0, 12))
+        tk.Label(box, text="🔍", bg=ENTRY_BG, fg=FG_DIM, font=(_UI, 10)).pack(side="left", padx=(8, 0))
+        tk.Entry(box, textvariable=self._q, width=8, bg=ENTRY_BG, fg=FG, insertbackground=FG,
+                 relief="flat", font=(_UI, 10)).pack(side="left", fill="x", expand=True,
+                                                     padx=6, pady=6)
+
+        # Second row: "Retry N failed" (only when something failed) on the left, sort on the right
+        self._list_bar = bar
+        self._retry_row = tk.Frame(view, bg=PANEL)
+        self._retry_row.pack(side="top", fill="x", padx=24, pady=(0, 8), after=bar)
+        self._btn_retry_all = _Button(self._retry_row, "", self._retry_all, "danger")
+        sort = tk.Frame(self._retry_row, bg=PANEL)
+        sort.pack(side="right")
         tk.Label(sort, text="Sort by", bg=PANEL, fg=FG_DIM, font=(_UI, 9)).pack(side="left", padx=(0, 6))
         menu = tk.OptionMenu(sort, self._v_sort, *SORTS.values(), command=lambda _v: self._on_sort())
         menu.config(bg=ENTRY_BG, fg=FG, activebackground=ACCENT, activeforeground=FG,
@@ -461,6 +484,8 @@ class TagsPage(tk.Frame):
         self._btn_back.pack(side="left")
         _Button(head, "Delete", self._delete, "danger").pack(side="right")
         _Button(head, "✎  Edit", self._edit, "primary").pack(side="right", padx=(0, 8))
+        self._btn_update = _Button(head, "⇧  Update", self._update_one)   # push this tag only
+        self._btn_update.pack(side="right", padx=(0, 8))
         _Button(head, "History", self._open_history).pack(side="right", padx=(0, 8))
 
         body = tk.Frame(view, bg=PANEL)
@@ -924,4 +949,3 @@ def build_tags(parent: tk.Frame) -> None:
     sync = TagSync(store)
     sync.start()
     TagsPage(parent, store, sync).pack(fill="both", expand=True)
-

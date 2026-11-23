@@ -5,16 +5,21 @@ What the user decided during duplicate review, kept in hoard.db:
 
   dupe_flags    files flagged "do not upload" (+ the reason, e.g. "lower resolution")
   dupe_ignored  pairs the user marked "not duplicates" (never grouped again)
+  dupe_sources  source URLs of discarded duplicates, attached to the file that was kept
 
 Nothing is ever deleted from disk. The Uploader asks `is_flagged(path)`.
 """
 
 from __future__ import annotations
 
+import logging
 import sqlite3
 import time
+from pathlib import Path
 
 from core.dupes import file_key
+
+log = logging.getLogger(__name__)
 
 
 def _now() -> str:
@@ -33,6 +38,10 @@ class DupeFlags:
                     a TEXT NOT NULL, b TEXT NOT NULL, ignored_at TEXT NOT NULL,
                     PRIMARY KEY (a, b));
                 CREATE TABLE IF NOT EXISTS dupe_prefs (key TEXT PRIMARY KEY, value TEXT);
+                CREATE TABLE IF NOT EXISTS dupe_sources (
+                    kept_key TEXT NOT NULL, source TEXT NOT NULL,
+                    from_path TEXT NOT NULL DEFAULT '', added_at TEXT NOT NULL,
+                    PRIMARY KEY (kept_key, source));
             """)
 
     # ── do not upload ─────────────────────────────────────────────────────────
@@ -56,6 +65,88 @@ class DupeFlags:
 
     def flagged_keys(self) -> set[str]:
         return {r[0] for r in self._db.execute("SELECT key FROM dupe_flags")}
+
+    # ── sources of discarded files ────────────────────────────────────────────
+    # When a duplicate is thrown away, where it came from is not lost: its source URL
+    # is attached to the file that was kept, and the Uploader adds it to that file's
+    # sources.
+    def add_source(self, kept_path: str, source: str, from_path: str = "") -> bool:
+        """Attach `source` to the kept file. True if it was new."""
+        key = file_key(kept_path)
+        if self._db.execute("SELECT 1 FROM dupe_sources WHERE kept_key=? AND source=?",
+                            (key, source)).fetchone():
+            return False
+        with self._db:
+            self._db.execute("INSERT INTO dupe_sources VALUES (?,?,?,?)",
+                             (key, source, str(from_path), _now()))
+        return True
+
+    def remove_source(self, kept_path: str, source: str) -> None:
+        with self._db:
+            self._db.execute("DELETE FROM dupe_sources WHERE kept_key=? AND source=?",
+                             (file_key(kept_path), source))
+
+    def sources_for(self, path: str) -> list[str]:
+        """Sources of the discarded duplicates of this (kept) file, oldest first.
+        Older versions stored the artist's page; that is replaced by the discarded image's own
+        post when it can be told, and dropped otherwise."""
+        rows = self._db.execute(
+            "SELECT source, from_path FROM dupe_sources WHERE kept_key=? ORDER BY rowid",
+            (file_key(path),)).fetchall()
+        pages = self._artist_pages() if rows else set()
+        out: list[str] = []
+        for src, from_path in rows:
+            if src.rstrip("/") in pages:
+                src = self.own_source(from_path) if from_path else ""
+            if src and src not in out:
+                out.append(src)
+        return out
+
+    def _record_of(self, path: str) -> tuple[str, str]:
+        """(site, artist page) of a downloaded file, from the download record."""
+        try:
+            rows = self._db.execute(
+                "SELECT filepath, site, source_url FROM artists_media WHERE filepath=? OR filename=?",
+                (str(path), Path(path).name)).fetchall()
+        except sqlite3.Error:
+            return "", ""
+        key = file_key(path)
+        for fp, site, url in rows:
+            if str(fp) == str(path) or file_key(fp) == key:
+                return str(site or ""), str(url or "")
+        return (str(rows[0][1] or ""), str(rows[0][2] or "")) if rows else ("", "")
+
+    def own_source(self, path: str) -> str:
+        """The address of the image's own post (never the artist's page): its gallery-dl
+        sidecar, else the post id read from the file name (core/post_url.py)."""
+        try:
+            from core.upload_data import derive_source_url
+            url = derive_source_url(Path(path), None)
+            if url:
+                return url
+        except Exception as e:                               # never block the review on this
+            log.debug("own_source: sidecar lookup failed for %s: %s", path, e)
+        from core.post_url import post_url, site_of
+        site, page = self._record_of(path)
+        return post_url(site or site_of(path), Path(path).name, page)
+
+    def _artist_pages(self) -> set[str]:
+        try:
+            return {str(r[0]).rstrip("/") for r in self._db.execute(
+                "SELECT DISTINCT source_url FROM artists_media "
+                "WHERE source_url IS NOT NULL AND source_url != ''")}
+        except sqlite3.Error:
+            return set()
+
+    def discard_sources(self, path: str) -> list[str]:
+        """Everything worth remembering when `path` is thrown away: its own source plus the
+        sources it had already collected from earlier discards (they move on to the new keeper)."""
+        out = []
+        own = self.own_source(path)
+        if own:
+            out.append(own)
+        out += [s for s in self.sources_for(path) if s not in out]
+        return out
 
     # ── not duplicates ────────────────────────────────────────────────────────
     @staticmethod

@@ -3,7 +3,8 @@ core/tagger_data.py
 -------------------
 Everything the Tagger page needs that is not drawing (no Tk):
 
-    scan_folder(folder)              every image under a folder
+    scan_folder(folder, skip)        every image under a folder (minus the skipped ones)
+    dnu_filter(db, base)             'is this image flagged do-not-upload?' (to skip it)
     load_tags(db, base, paths)       tags of many images at once (one DB query + one walk)
     parse_query / matches            "dog -cat wol*"  tag search
     Selection                        click / Ctrl+click / Shift+click / select all
@@ -21,6 +22,7 @@ import os
 import queue
 import sqlite3
 import threading
+import time
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
@@ -41,15 +43,34 @@ THUMB = 150
 
 # ── Folder and tags ──────────────────────────────────────────────────────────
 
-def scan_folder(folder: str | Path) -> list[Path]:
-    """Every image below `folder` in path order. Hidden folders (.tags ...) are skipped."""
+def scan_folder(folder: str | Path, skip: "Callable[[Path], bool] | None" = None,
+                stats: dict | None = None) -> list[Path]:
+    """Every image below `folder` in path order. Hidden folders (.tags ...) are skipped.
+
+    `skip(path)` drops an image (the Tagger passes dnu_filter). If `stats` is given it
+    receives `skipped`, how many images were left out.
+    """
     out: list[Path] = []
+    skipped = 0
     for root, dirs, files in os.walk(folder):
         dirs[:] = sorted(d for d in dirs if not d.startswith("."))
         for f in files:
             if os.path.splitext(f)[1].lower() in IMAGE_EXT:
-                out.append(Path(root) / f)
+                p = Path(root) / f
+                if skip is not None and skip(p):
+                    skipped += 1
+                    continue
+                out.append(p)
+    if stats is not None:
+        stats["skipped"] = skipped
     return sorted(out, key=lambda p: str(p).lower())
+
+
+def dnu_filter(db: FileDB | None, base: Path) -> "Callable[[Path], bool]":
+    """Tells whether an image is flagged "do not upload": the flag the duplicate finder and
+    the Uploader share (see core/dnu.py). The flags are read once, not once per image."""
+    from core.dnu import DoNotUpload
+    return DoNotUpload(db, base)
 
 
 def _clean(tags: list[str], artist: str) -> list[str]:
@@ -262,6 +283,26 @@ class ThumbStore:
         return jpg
 
 
+def explain_unreadable(path: Path, err: Exception) -> str:
+    """Plain reason an image could not be opened (Errno 13 alone says very little)."""
+    text = str(path)
+    if text[:1] in ("\\", "/") and not path.drive and os.name == "nt":
+        return (f"{err} (the path has no drive letter, so Windows reads it from the current "
+                "drive: check the folder chosen in the Tagger)")
+    try:
+        if os.path.isdir(path):
+            return f"{err} (it is a folder, not a file)"
+        if not os.path.exists(path):
+            return f"{err} (the file no longer exists)"
+        if not os.access(path, os.R_OK):
+            return f"{err} (no read permission for this file)"
+    except OSError:
+        pass
+    if isinstance(err, PermissionError):
+        return f"{err} (the file is locked by another program, or a cloud-sync placeholder not downloaded)"
+    return str(err)
+
+
 class ThumbLoader:
     """Background thread that makes previews on request; `poll()` lists finished paths."""
 
@@ -272,6 +313,7 @@ class ThumbLoader:
         self._wanted: set[Path] = set()
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
+        self._warned = False
 
     def request(self, path: Path) -> None:
         with self._lock:
@@ -286,14 +328,30 @@ class ThumbLoader:
     def _run(self) -> None:
         while True:
             path = self._todo.get()
-            try:
-                jpg = self._store.make(path)
-            except Exception as e:                  # unreadable image: show a placeholder
-                log.debug("thumbnail failed for %s: %s", path, e)
-                jpg = None
+            jpg = None
+            for attempt in range(3):
+                try:
+                    jpg = self._store.make(path)
+                    break
+                except PermissionError as e:        # often a lock (antivirus, sync client): retry
+                    if attempt < 2:
+                        time.sleep(0.3)
+                        continue
+                    self._failed(path, e)
+                except Exception as e:              # unreadable image: show a placeholder
+                    self._failed(path, e)
+                    break
             with self._lock:
                 self._wanted.discard(path)
             self._done.put((path, jpg))
+
+    def _failed(self, path: Path, err: Exception) -> None:
+        why = explain_unreadable(path, err)
+        log.debug("thumbnail failed for %s: %s", path, why)
+        if not self._warned:                        # say it once, even without debug logging
+            self._warned = True
+            log.warning("Some previews cannot be made (first: %s: %s). More lines at DEBUG level.",
+                        path, why)
 
     def poll(self) -> list[tuple[Path, bytes | None]]:
         out = []

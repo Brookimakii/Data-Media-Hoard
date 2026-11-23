@@ -109,6 +109,7 @@ def build_jobs(
     downloadable_sites: set[str],
     base_dir: str,
     gdl_config: str = "./config.json",
+    archives_dir: str = "./archives",
 ) -> list[dict[str, str]]:
     """
     Build a flat list of download jobs from the selected artists.
@@ -123,6 +124,7 @@ def build_jobs(
     downloadable_sites : set of site keys allowed by the config
     base_dir           : root directory for all downloads
     gdl_config         : path to the gallery-dl config.json file
+    archives_dir       : folder of the per-artist gallery-dl archives
     """
     jobs: list[dict[str, str]] = []
 
@@ -148,6 +150,7 @@ def build_jobs(
                         "url":        url,
                         "output":     out_path,
                         "gdl_config": gdl_config,
+                        "archives_dir": archives_dir,
                     })
 
     log.debug(

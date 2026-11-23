@@ -31,6 +31,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Callable
 
+from core import download_errors as derr
 from utils.logger import SessionLogger
 
 log = logging.getLogger(__name__)
@@ -59,7 +60,8 @@ def build_command(job: dict[str, str]) -> list[str]:
         gallery-dl -c <config> -D <output> --download-archive <archive> <url>
     """
     gdl_config   = job.get("gdl_config", "./config.json")
-    archive_path = os.path.join("./archives", f"{job['artist']}.sqlite3")
+    archive_path = os.path.join(job.get("archives_dir") or "./archives",
+                                f"{job['artist']}.sqlite3")
     return [
         "gallery-dl",
         "--write-metadata",
@@ -133,7 +135,7 @@ def run_gallery_dl(
     [extractor][error] and [extractor][warning] lines emitted by gallery-dl.
     """
     os.makedirs(job["output"], exist_ok=True)
-    os.makedirs("./archives", exist_ok=True)
+    os.makedirs(job.get("archives_dir") or "./archives", exist_ok=True)
 
     cmd     = build_command(job)
     cmd_str = " ".join(cmd)
@@ -372,8 +374,11 @@ def run_gallery_dl(
             # The second bracketed token is the severity — match that instead
             # of the literal word "extractor" which is never actually used.
             stripped = line.strip()
-            if re.search(r'^\[[^\]]+\]\[(?:error|warning)\]', stripped):
+            # "(X/Y)" = attempt X of Y: only a real failure once X == Y, so earlier ones
+            # are not counted (they stay in the log).
+            if re.search(r'^\[[^\]]+\]\[(?:error|warning)\]', stripped) and not derr.is_retry(stripped):
                 error_lines.append(stripped)
+                event_cb("error_line", (job["artist"], job["site"], job["url"], stripped))
                 event_cb("error_count", (job["artist"], job["site"], job["url"], len(error_lines)))
 
             if _is_download_line(line):

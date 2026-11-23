@@ -12,11 +12,15 @@ Every file of a group is in one of three states:
 
 Until "Process" the user's marks are only staged in memory. Unmarked files get a
 suggestion: the best copy is kept, the others are thrown.
+
+When a file is thrown, its source URL is not lost: "Process" attaches it to the files
+kept from the same group, and the Uploader lists it among that file's sources.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import Callable
 
 from core.dupe_flags import DupeFlags
 from core.dupes import Entry, Group, keeper_reason
@@ -72,11 +76,17 @@ class Plan:
     thrown: int = 0
     edits: int = 0
     skipped: int = 0               # groups with nothing kept: left untouched
+    # (kept path, source URL, path of the discarded file it came from)
+    sources: list[tuple[str, str, str]] = field(default_factory=list)
 
 
 def plan_process(groups: list[Group], entries: list[Entry], review: Review,
-                 flagged: set[str]) -> Plan:
+                 flagged: set[str],
+                 sources_of: Callable[[str], list[str]] | None = None) -> Plan:
+    """`sources_of(path)` gives the source URLs worth remembering for a discarded file;
+    they are attached to every file kept from the same group."""
     plan = Plan()
+    seen_sources: set[tuple[str, str]] = set()
     for g in groups:
         st = review.states(g, entries, flagged)
         keepers = [i for i in g.members if st[i] == KEEP] or [i for i in g.members if st[i] == EDIT]
@@ -90,6 +100,11 @@ def plan_process(groups: list[Group], entries: list[Entry], review: Review,
             if st[i] == THROW:
                 plan.thrown += 1
                 plan.flag.append((e.path, keeper_reason(ref, e)))
+                for src in (sources_of(e.path) if sources_of else []):
+                    for k in keepers:
+                        if (entries[k].key, src) not in seen_sources:
+                            seen_sources.add((entries[k].key, src))
+                            plan.sources.append((entries[k].path, src, e.path))
             else:
                 plan.kept += st[i] == KEEP
                 plan.edits += st[i] == EDIT
@@ -111,6 +126,9 @@ def apply_plan(plan: Plan, flags: DupeFlags) -> list[tuple]:
         if flags.is_flagged(path):
             undo.append(("unflag", path, flags.reason(path)))
             flags.unflag(path)
+    added = [(kept, src) for kept, src, frm in plan.sources if flags.add_source(kept, src, frm)]
+    if added:
+        undo.append(("sources", added))
     already = flags.ignored_pairs()
     for a, b in plan.ignore:
         flags.ignore_pair(a, b)
@@ -128,6 +146,9 @@ def undo_ops(ops: list[tuple], flags: DupeFlags) -> bool:
             flags.unflag(op[1]) if op[2] is None else flags.flag(op[1], op[2])
         elif op[0] == "unflag":
             flags.flag(op[1], op[2])
+        elif op[0] == "sources":
+            for kept, src in op[1]:
+                flags.remove_source(kept, src)
         elif op[0] == "ignore":
             with flags._db:
                 for a, b in op[1]:

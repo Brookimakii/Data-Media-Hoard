@@ -32,9 +32,10 @@ from tkinter import filedialog, messagebox
 
 from PIL import Image, ImageTk
 
+from core import name_search
 from core.dupe_flags import DupeFlags
 from core.dupes import (
-    FLOOR, DupeIndex, Entry, Group, Pair, ScanReport, build_groups, find_pairs,
+    FLOOR, VIDEO_EXT, DupeIndex, Entry, Group, Pair, ScanReport, build_groups, find_pairs,
 )
 from core.dupes_sort import SORT_OPTIONS, SORT_KEYS, direction_text, sort_groups
 from core.dupes_review import (
@@ -47,7 +48,7 @@ from ui.dupes_compare import STATE_COLOR, STATE_TEXT, Btn, ComparePanel, _Segmen
 from ui.canvas_list import CanvasList
 from ui.theme import (
     ACCENT, ACCENT2, BORDER, COLOR_FAIL, COLOR_OK, COLOR_RUNNING, ENTRY_BG, FG, FG_DIM,
-    FONT_BTN, PANEL,
+    FONT_BTN, PANEL, style_scale,
 )
 
 log = logging.getLogger(__name__)
@@ -131,9 +132,8 @@ class DupesPage(tk.Frame):
         ctl.pack(fill="x", padx=18, pady=(0, 6))
         tk.Label(ctl, text="Similarity", bg=PANEL, fg=FG_DIM, font=(_UI, 9)).pack(side="left")
         self._scale = tk.Scale(ctl, from_=int(FLOOR), to=100, orient="horizontal", showvalue=0,
-                               length=240, bg=PANEL, troughcolor=ENTRY_BG, highlightthickness=0,
-                               bd=0, sliderrelief="flat", activebackground=ACCENT,
                                command=self._on_scale)
+        style_scale(self._scale, length=260)
         self._scale.set(self._threshold)
         self._scale.pack(side="left", padx=8)
         self._scale.bind("<ButtonRelease-1>", lambda _e: self._regroup())
@@ -152,6 +152,19 @@ class DupesPage(tk.Frame):
         self._btn_flip.pack(side="left", padx=6)
         self._lbl_stats = tk.Label(ctl, text="", bg=PANEL, fg=FG_DIM, font=(_UI, 9), anchor="e")
         self._lbl_stats.pack(side="right")
+        self._v_search = tk.StringVar()
+        srow = tk.Frame(self._list, bg=PANEL)
+        srow.pack(fill="x", padx=18, pady=(0, 6))
+        tk.Label(srow, text="Search name", bg=PANEL, fg=FG_DIM, font=(_UI, 9)).pack(side="left")
+        search = tk.Entry(srow, textvariable=self._v_search, bg=ENTRY_BG, fg=FG, insertbackground=FG,
+                          relief="flat", highlightthickness=1, highlightbackground=BORDER,
+                          highlightcolor=ACCENT, font=(_UI, 10))
+        search.pack(side="left", fill="x", expand=True, padx=8, ipady=4)
+        tk.Label(srow, text='word · "a phrase" · -exclude · * ? wildcards · folder\\name', bg=PANEL,
+                 fg=FG_DIM, font=(_UI, 8)).pack(side="left")
+        self._search_job: str | None = None
+        self._v_search.trace_add("write", lambda *_a: self._search_changed())
+        search.bind("<Escape>", lambda _e: self._v_search.set(""))
 
         tools = tk.Frame(self._list, bg=PANEL)
         tools.pack(fill="x", padx=18, pady=(0, 6))
@@ -179,7 +192,8 @@ class DupesPage(tk.Frame):
     def _build_detail(self) -> None:
         self._detail = ComparePanel(self, on_back=self._back, on_prev=lambda: self._goto(-1),
                                     on_next=lambda: self._goto(1), get_state=self._state_of,
-                                    set_state=self._set_state)
+                                    set_state=self._set_state,
+                                    on_process=self._process_current)
 
     def _show(self, name: str) -> None:
         self._view_name = name
@@ -292,12 +306,22 @@ class DupesPage(tk.Frame):
 
     def _apply_filter(self, reset: bool = False) -> None:
         self._flagged = self._flags.flagged_keys()
+        inc, exc = name_search.parse(self._v_search.get())
         self._shown = [g for g in self._groups
-                       if not self._hide_done or not is_done(g, self._entries, self._flagged)]
+                       if (not self._hide_done or not is_done(g, self._entries, self._flagged))
+                       and (not (inc or exc) or any(
+                           name_search.matches(self._entries[i].path, inc, exc)
+                           for i in g.members))]
         self._shown = sort_groups(self._shown, self._entries, self._sort_key, self._sort_flip,
                                   [self._base, self._scan_root], self._review, self._flagged)
         self._rlist.set_count(len(self._shown), reset=reset)
         self._refresh_all()
+
+    def _search_changed(self) -> None:
+        """Filter the list a moment after the last key (the list can be long)."""
+        if self._search_job:
+            self.after_cancel(self._search_job)
+        self._search_job = self.after(250, lambda: self._apply_filter(reset=True))
 
     def _on_sort(self, label: str) -> None:
         self._sort_key = self._sort_labels.get(label, "similarity")
@@ -352,10 +376,33 @@ class DupesPage(tk.Frame):
                 photo = ImageTk.PhotoImage(im.convert("RGB"))
         except Exception:                              # unreadable file / no preview
             photo = None
+        if photo is None and (e.is_clip or Path(e.path).suffix.lower() in VIDEO_EXT):
+            photo = self._clip_tile(e)                 # video without a poster: never a blank tile
         self._photos[e.key] = photo
         while len(self._photos) > 2500:
             self._photos.popitem(last=False)
         return photo
+
+    def _clip_tile(self, e: Entry):
+        """Stand-in for a video that has no stored poster (scanned before ffmpeg was installed):
+        a dark tile with ▶ and the length. A rescan with ffmpeg available fills in real posters."""
+        try:
+            from PIL import ImageDraw
+            w, h = _THUMB
+            tile = Image.new("RGB", (w, h), (34, 34, 42))
+            d = ImageDraw.Draw(tile)
+            cx, cy, r = w // 2, h // 2 - 6, min(w, h) // 6
+            d.polygon([(cx - r // 2, cy - r), (cx - r // 2, cy + r), (cx + r, cy)],
+                      fill=(200, 200, 215))
+            if e.duration:
+                d.text((cx, h - 16), f"{int(e.duration // 60)}:{int(e.duration % 60):02d}",
+                       fill=(200, 200, 215), anchor="mm")
+            else:
+                d.text((cx, h - 16), Path(e.path).suffix.lstrip(".").upper(),
+                       fill=(200, 200, 215), anchor="mm")
+            return ImageTk.PhotoImage(tile)
+        except Exception:                              # noqa: BLE001
+            return None
 
     def _draw_row(self, cv: tk.Canvas, i: int, y: int, width: int, tag: str) -> None:
         """One group row, drawn straight on the canvas (cheap: no widgets)."""
@@ -435,11 +482,15 @@ class DupesPage(tk.Frame):
         self._say(f"Marked {n} file(s): {STATE_TEXT[state].lower()}. Applied when you press Process all.")
 
     def _process(self) -> None:
-        plan = plan_process(self._groups, self._entries, self._review, self._flagged)
+        plan = plan_process(self._groups, self._entries, self._review, self._flagged,
+                            sources_of=self._flags.discard_sources)
         if not plan.groups:
             self._say("Nothing to process.", error=True)
             return
         skip = f"\n{plan.skipped} group(s) have no file kept and will be left alone." if plan.skipped else ""
+        if plan.sources:
+            skip += (f"\n{len(plan.sources)} source link(s) of the discarded files will be "
+                     "listed on the kept files when you upload them.")
         ok = messagebox.askokcancel(
             "Process all groups",
             f"{plan.groups} groups:\n"
@@ -457,6 +508,34 @@ class DupesPage(tk.Frame):
         self._regroup()
         self._say(f"Processed {plan.groups} groups: {plan.thrown} flagged, {plan.kept} kept, "
                   f"{plan.edits} edits.")
+
+    def _process_current(self) -> None:
+        """Detail view: apply the decisions of the open group only, then move on."""
+        if not 0 <= self._gi < len(self._shown):
+            return
+        g = self._shown[self._gi]
+        plan = plan_process([g], self._entries, self._review, self._flagged,
+                            sources_of=self._flags.discard_sources)
+        if not plan.groups:
+            self._say("This group has no file kept: nothing processed.", error=True)
+            return
+        ops = apply_plan(plan, self._flags)
+        self._review.clear({self._entries[i].key for i in g.members})
+        self._undo.append(ops)
+        self._sel.clear()
+        at = self._gi
+        self._regroup()
+        self._say(f"Group processed: {plan.thrown} flagged, {plan.kept} kept, {plan.edits} edits. "
+                  "Undo restores it.")
+        if not self._shown:
+            self._back()
+            return
+        # a finished group leaves the list when "hide done" is on, so the next one takes its place
+        nxt = at if self._hide_done else at + 1
+        if nxt >= len(self._shown):
+            self._back()
+        else:
+            self.open_group(nxt)
 
     def _undo_last(self) -> None:
         if not self._undo:

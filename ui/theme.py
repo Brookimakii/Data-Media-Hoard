@@ -88,3 +88,16 @@ STATUS_CIRCLES = {
 # ── Misc layout constants ──────────────────────────────────────────────────────
 PAD_OUTER = 30   # horizontal padding for top-level sections
 COLS      = 3    # columns in the artist checklist grid
+
+# Sliders: Tk paints the knob with the widget's own background, so on a dark panel it vanished
+# into the track. Accent knob, lighter track, bigger handle.
+TROUGH = "#34344a"
+
+
+def style_scale(scale, length: int | None = None) -> None:
+    """Make a tk.Scale easy to see and to grab (call right after creating it)."""
+    opts = dict(bg=ACCENT, activebackground=ACCENT2, troughcolor=TROUGH, relief="flat", bd=0,
+                highlightthickness=0, sliderrelief="flat", width=14, sliderlength=26)
+    if length:
+        opts["length"] = length
+    scale.config(**opts)
