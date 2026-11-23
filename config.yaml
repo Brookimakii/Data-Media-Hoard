@@ -4,12 +4,14 @@ archives_dir: ./archives
 log_dir: ./logs
 database: ./hoard.db
 downloadable_sites:
-- danbooru
 - artstation
-- twitter
 - bluesky
-- tumblr
+- danbooru
+- e621
 - pawchive
+- rule34
+- tumblr
+- twitter
 fic_tracker:
   fic_file: ./ao3.txt
   stale_months: 6
