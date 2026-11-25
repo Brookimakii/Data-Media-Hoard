@@ -28,6 +28,7 @@ import logging
 import queue
 import sqlite3
 import threading
+import time
 import tkinter as tk
 from collections import OrderedDict
 from io import BytesIO
@@ -36,6 +37,7 @@ from tkinter import filedialog
 
 from PIL import Image, ImageTk
 
+from core import media_group as mg
 from core import sort_paths as sp
 from core import ai_tagger, name_search, tagger_data as td, tagger_settings, tagging
 from core.catalogue import load_config
@@ -47,6 +49,7 @@ from ui.artists_page import _Button, _caption, _entry
 from ui.autocomplete import Autocomplete
 from ui.tagger_autotag_dialog import AutoTagPlan, open_autotag
 from ui.canvas_list import CanvasList
+from ui.filter_bar import FilterBar
 from ui.dupes_compare import _Pane
 from ui.tags_page import TYPE_COLOR
 from ui.theme import (
@@ -56,6 +59,7 @@ from ui.theme import (
 _UI = FONT_BTN[0]
 _CELL = 164                      # grid cell (thumbnail 150 + gap)
 _PANEL_W = 340
+_HEAD_H = 34                      # a group header row in the grid
 _AMBER = "#d9a441"
 _POLL_MS = 120
 _PHOTO_CACHE = 500
@@ -137,6 +141,9 @@ class TaggerPage(tk.Frame):
         self._index: dict[Path, int] = {}
         self._sel = td.Selection()
         self._per_row = 1
+        self._rows: list[tuple] = []             # grid rows: ("head", label, n) | ("cells", first, n)
+        self._row_of: list[int] = []             # view index -> its grid row
+        self._spans: list[tuple[str, int, int]] = []   # (group label, first, end) when grouping
         self._undo: list[tuple[str, list[tagging.TagEdit]]] = []
         self._jpgs: dict[Path, bytes | None] = {}
         self._photos: "OrderedDict[Path, ImageTk.PhotoImage]" = OrderedDict()
@@ -223,6 +230,9 @@ class TaggerPage(tk.Frame):
             "-word excludes · * and ? are wildcards"), add="+")
         self._v_query.trace_add("write", lambda *_a: self._query_changed())
         self._style_filters()
+        self._fbar = FilterBar(self, self._filters_changed, with_tags=False,
+                               group=self._load_group())
+        self._fbar.pack(fill="x", padx=20, pady=(0, 8))
 
         body = tk.Frame(self, bg=PANEL)
         body.pack(fill="both", expand=True, padx=20, pady=(0, 6))
@@ -400,16 +410,31 @@ class TaggerPage(tk.Frame):
     def _arrow(self, name: str) -> None:
         if not self._view:
             return
-        step = {"left": -1, "right": 1, "up": -self._per_row, "down": self._per_row}[name]
+        step = {"left": -1, "right": 1, "up": -1, "down": 1}[name]
         if self._screen == "viewer":
             if name in ("left", "right"):
                 self._step(step)
             return
         cur = self._sel.ordered()[-1] if len(self._sel) else (0 if step > 0 else len(self._view) - 1)
-        nxt = max(0, min(len(self._view) - 1, cur + step if len(self._sel) else cur))
+        if len(self._sel) and name in ("up", "down"):
+            nxt = self._vertical(cur, step)
+        else:
+            nxt = max(0, min(len(self._view) - 1, cur + step if len(self._sel) else cur))
         self._changed_cells(self._sel.click(nxt))
-        self._grid.see(nxt // self._per_row)
+        self._grid.see(self._row_of[nxt])
         self._schedule_panel()
+
+    def _vertical(self, i: int, d: int) -> int:
+        """The image above / below `i` (same column, skipping group headers)."""
+        row = self._row_of[i]
+        col = i - self._rows[row][1]
+        r = row + d
+        while 0 <= r < len(self._rows) and self._rows[r][0] == "head":
+            r += d
+        if not 0 <= r < len(self._rows):
+            return i
+        _k, first, n = self._rows[r]
+        return first + min(col, n - 1)
 
     # ══ Loading and filtering ═════════════════════════════════════════════════
 
@@ -453,6 +478,7 @@ class TaggerPage(tk.Frame):
         self._scores.clear()
         self._canon.clear()
         self._closure.clear()
+        self._fbar.set_sites(mg.sites_in(paths))
         self._apply_filter(reset=True)
         hidden = (stats or {}).get("skipped", 0)
         note = f" ({hidden} left out: marked do-not-upload)" if hidden else ""
@@ -479,6 +505,28 @@ class TaggerPage(tk.Frame):
         self._closure.clear()
         self._apply_filter()
         self._schedule_panel()
+
+    # ── Filter menus and grouping ─────────────────────────────────────────────
+
+    def _load_group(self) -> str:
+        try:
+            from core.dupe_flags import DupeFlags
+            g = DupeFlags(self._db.connection).get_pref("tagger.group", mg.NONE)
+            return g if g in dict(mg.GROUPS) else mg.NONE
+        except Exception:                               # noqa: BLE001
+            return mg.NONE
+
+    def _filters_changed(self) -> None:
+        try:
+            from core.dupe_flags import DupeFlags
+            DupeFlags(self._db.connection).set_pref("tagger.group", self._fbar.group)
+        except Exception as e:                          # noqa: BLE001
+            log.debug("tagger: group not saved: %s", e)
+        self._apply_filter(reset=True)
+
+    def _mtime(self, p: Path) -> float | None:
+        ns = self._meta.get(p, (0, 0))[0]
+        return ns / 1e9 if ns else None
 
     # ── Sorting ───────────────────────────────────────────────────────────────
 
@@ -546,7 +594,22 @@ class TaggerPage(tk.Frame):
             if (n_inc or n_exc) and not name_search.matches(str(p), n_inc, n_exc):
                 continue
             keep.append(p)
-        keep = self._sorted(keep)
+        flt, group = self._fbar.filters, self._fbar.group
+        if flt.needs_date or group in mg.NEEDS_DATE:
+            missing = [p for p in keep if p not in self._meta]
+            if missing:
+                self._meta.update(sp.file_meta(missing))
+        if flt.active:
+            now = time.time()
+            keep = [p for p in keep if mg.keep(p, flt, None, self._mtime(p), now)]
+        groups = mg.arrange(self._sorted(keep), group, self._sort_desc, self._mtime, self._base)
+        keep = [p for _label, ps in groups for p in ps]
+        self._spans = []
+        if group != mg.NONE:
+            at = 0
+            for label, ps in groups:
+                self._spans.append((label, at, at + len(ps)))
+                at += len(ps)
         selected = {self._view[i] for i in self._sel.items if i < len(self._view)}
         self._view = keep
         self._index = {p: i for i, p in enumerate(keep)}
@@ -590,8 +653,20 @@ class TaggerPage(tk.Frame):
     def _relayout(self, reset: bool = False) -> None:
         width = max(self._grid.canvas.winfo_width(), _CELL)
         self._per_row = max(1, (width - 8) // _CELL)
-        rows = -(-len(self._view) // self._per_row)
-        self._grid.set_count(rows, reset=reset)
+        self._rows = []
+        self._row_of = [0] * len(self._view)
+        for label, a, b in (self._spans or [("", 0, len(self._view))]):
+            if self._spans:
+                self._rows.append(("head", label, b - a))
+            i = a
+            while i < b:
+                n = min(self._per_row, b - i)
+                for k in range(n):
+                    self._row_of[i + k] = len(self._rows)
+                self._rows.append(("cells", i, n))
+                i += n
+        heights = [_HEAD_H if r[0] == "head" else _CELL for r in self._rows]
+        self._grid.set_count(len(self._rows), reset=reset, heights=heights if self._spans else None)
 
     def _on_resize(self) -> None:
         width = max(self._grid.canvas.winfo_width(), _CELL)
@@ -621,11 +696,19 @@ class TaggerPage(tk.Frame):
         return None
 
     def _draw_row(self, c: tk.Canvas, row: int, y: int, width: int, tag: str) -> None:
-        first = row * self._per_row
-        for col in range(self._per_row):
+        if row >= len(self._rows):
+            return
+        kind, first, count = self._rows[row]
+        if kind == "head":
+            c.create_rectangle(0, y + 4, max(width, 1), y + _HEAD_H - 2, fill=ENTRY_BG, outline="",
+                               tags=(tag,))
+            c.create_text(14, y + _HEAD_H // 2 + 1, text=first, anchor="w", fill=FG,
+                          font=(_UI, 11, "bold"), tags=(tag,))
+            c.create_text(max(width, 1) - 14, y + _HEAD_H // 2 + 1, text=f"{count} · click to select",
+                          anchor="e", fill=FG_DIM, font=(_UI, 9), tags=(tag,))
+            return
+        for col in range(count):
             i = first + col
-            if i >= len(self._view):
-                break
             path = self._view[i]
             x = 4 + col * _CELL
             on = i in self._sel
@@ -648,11 +731,16 @@ class TaggerPage(tk.Frame):
                               font=(_UI, 9), tags=(tag,))
 
     def _item_at(self, row: int, x: int) -> int | None:
+        if not 0 <= row < len(self._rows) or self._rows[row][0] != "cells":
+            return None
+        _kind, first, count = self._rows[row]
         col = (x - 4) // _CELL
-        i = row * self._per_row + col
-        return i if 0 <= col < self._per_row and 0 <= i < len(self._view) else None
+        return first + col if 0 <= col < count else None
 
     def _grid_click(self, row: int, x: int) -> None:
+        if 0 <= row < len(self._rows) and self._rows[row][0] == "head":
+            self._select_group(row)
+            return
         i = self._item_at(row, x)
         if i is None:
             return
@@ -666,13 +754,22 @@ class TaggerPage(tk.Frame):
         if i is not None:
             self._open(self._view[i])
 
+    def _select_group(self, head_row: int) -> None:
+        """Click on a group header: select every image of that group."""
+        label = self._rows[head_row][1]
+        span = next(((a, b) for lbl, a, b in self._spans if lbl == label), None)
+        if span and span[1] > span[0]:
+            changed = self._sel.click(span[0]) | self._sel.click(span[1] - 1, shift=True)
+            self._changed_cells(changed)
+            self._schedule_panel()
+
     def _select_all(self) -> None:
         self._changed_cells(self._sel.select_all(len(self._view)))
         self._schedule_panel()
         self._update_count()
 
     def _changed_cells(self, idxs: set[int]) -> None:
-        for r in {i // self._per_row for i in idxs}:
+        for r in {self._row_of[i] for i in idxs if i < len(self._row_of)}:
             self._grid.redraw_row(r)
         self._update_count()
 
@@ -750,7 +847,7 @@ class TaggerPage(tk.Frame):
     def _to_grid(self) -> None:
         self._show("grid")
         if self._viewing in self._index:
-            self._grid.see(self._index[self._viewing] // self._per_row)
+            self._grid.see(self._row_of[self._index[self._viewing]])
 
     def _step(self, d: int) -> None:
         """Previous / next image. Over the grid it moves the selection with it."""
@@ -1077,7 +1174,7 @@ class TaggerPage(tk.Frame):
                 self._jpgs[path] = jpg
                 i = self._index.get(path)
                 if i is not None:
-                    self._grid.redraw_row(i // self._per_row)
+                    self._grid.redraw_row(self._row_of[i])
         events = self._ai.poll()
         for ev in events:
             if ev.kind == "download":
