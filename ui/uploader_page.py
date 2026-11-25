@@ -552,7 +552,10 @@ class UploaderPage(tk.Frame):
         inc, exc = name_search.parse(self._v_search.get())
         todo = (PENDING, FAILED)
         shown = self._current if self._files else None          # the image being worked on
-        pending = [f for f in self._all if self._queue.status(str(f)) in todo]
+        if self._dnu is not None:                        # flagged since the queue was loaded
+            self._dnu.refresh()
+        pending = [f for f in self._all if self._queue.status(str(f)) in todo
+                   and not (self._dnu is not None and self._dnu.is_dnu(f))]
         named = [f for f in pending if name_search.matches(str(f), inc, exc)]
         flt, group = self._fbar.filters, self._fbar.group
         if flt.needs_date or group in mg.NEEDS_DATE:

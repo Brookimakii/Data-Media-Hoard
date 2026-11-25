@@ -56,6 +56,16 @@ class DoNotUpload:
             from core.upload_data import UploadedDNU
             self._json = registry or UploadedDNU(self._base)
 
+    def refresh(self) -> None:
+        """Read the flags again: another page (the Media Library, the duplicate finder) may
+        have set or cleared some since this object was made."""
+        if self._flags is not None:
+            try:
+                self._keys = self._flags.flagged_keys()
+                self._names = {os.path.basename(k) for k in self._keys}
+            except Exception as e:                   # noqa: BLE001
+                log.warning("do-not-upload flags not refreshed: %s", e)
+
     # ── ask ───────────────────────────────────────────────────────────────────
     def is_dnu(self, path: str | Path) -> bool:
         # file_key() resolves the real path (slow, once per file of a scan): only needed when

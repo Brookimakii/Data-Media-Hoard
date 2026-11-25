@@ -32,6 +32,7 @@ from ui.artists_page import build_artists
 from ui.downloader_page import build_downloader_page
 from ui.downloader_settings_ui import build_artist_settings, build_downloader_settings
 from ui.dupes_page import build_duplicates
+from ui.media_page import build_media_library
 from ui.tagger_page import build_tagger
 from ui.tagger_settings_ui import build_tagger_settings
 from ui.tags_page import build_tags
@@ -84,13 +85,16 @@ FEATURES: tuple[MacroFeature, ...] = (
                        settings=build_downloader_settings,
                        tools=(HeaderTool("artist_settings", "🎨", "Artist settings",
                                          build_artist_settings, size=(1100, 760)),)),
-            SubFeature("duplicates", "Duplicates", "🔍",
-                       "Find and resolve duplicate and near-duplicate files.",
-                       builder=build_duplicates),
             SubFeature("tag_media", "Tag Media", "🏷",
                        "Batch-tag downloaded media, with AI suggestions.",
                        builder=build_tagger,
                        settings=build_tagger_settings),
+            SubFeature("media_library", "Media Library", "🗃",
+                       "Browse your media; filter, sort, group, and flag files Do Not Upload.",
+                       builder=build_media_library),
+            SubFeature("duplicates", "Duplicates", "🔍",
+                       "Find and resolve duplicate and near-duplicate files.",
+                       builder=build_duplicates),
             SubFeature("uploader", "Uploader", "⬆",
                        "Upload your tagged media to a booru.",
                        builder=build_uploader_page,
