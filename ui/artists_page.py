@@ -34,6 +34,7 @@ from urllib.parse import urlparse
 from core.artist_store import ArtistError, ArtistStore, artists_from_yaml
 from core.artist_sync import ArtistSync
 from core.file_db import get_db
+from ui.placement import center_over
 from ui.theme import (
     ACCENT, ACCENT2, BORDER, BTN_BG, BTN_FG, BTN_HOV, COLOR_FAIL, COLOR_OK,
     ENTRY_BG, FG, FG_DIM, FONT_BTN, FONT_SUB, PANEL, SEL_BG,
@@ -212,7 +213,7 @@ class ArtistsPage(tk.Frame):
             if self._sync is not None:
                 cfg = self._sync.settings()
                 if not cfg.configured:
-                    parts.append("Push is off: set the server login in ⚙ (top right).")
+                    parts.append("Push is off: set your login in 🔗 Personal booru (main menu).")
                 elif not cfg.auto_push:
                     parts.append("Auto-push is off.")
         self._hint.config(text="    ".join(parts))
@@ -815,10 +816,7 @@ class _HistoryDialog(tk.Toplevel):
         self._refresh()
 
         self.update_idletasks()
-        top = page.winfo_toplevel()
-        x = top.winfo_rootx() + (top.winfo_width() - self.winfo_width()) // 2
-        y = top.winfo_rooty() + (top.winfo_height() - self.winfo_height()) // 2
-        self.geometry(f"+{max(0, x)}+{max(0, y)}")
+        center_over(self, page)
 
     def _flip(self, step: int) -> None:
         self._page_no += step

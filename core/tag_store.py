@@ -43,6 +43,7 @@ SORTS = {
     "category": "Type",
     "implies": "Implications",
     "aliases": "Synonyms",
+    "wiki": "Wiki",
     "updated": "Last edited",
 }
 
@@ -210,11 +211,22 @@ class TagStore:
     # ── Queries ───────────────────────────────────────────────────────────────
 
     @staticmethod
-    def _where(query: str, category: str) -> tuple[str, list[Any]]:
+    def _where(query: str, category: str, implies: str = "any", wiki: str = "any",
+               synonym: str = "any") -> tuple[str, list[Any]]:
+        """`implies` / `wiki`: "any", "with" (has implications / has a wiki) or "without".
+        `synonym`: "with" = only tags that are a synonym of another tag, "without" = hide them."""
         sql, args = "deleted_at IS NULL", []
         if category and category != "all":
             sql += " AND category = ?"
             args.append(category)
+        if implies in ("with", "without"):
+            sql += " AND json_array_length(implies) " + (">" if implies == "with" else "=") + " 0"
+        if wiki in ("with", "without"):
+            sql += " AND TRIM(wiki) " + ("<>" if wiki == "with" else "=") + " ''"
+        if synonym in ("with", "without"):
+            sql += (" AND name " + ("IN" if synonym == "with" else "NOT IN") +
+                    " (SELECT j.value FROM tags o, json_each(o.aliases) j"
+                    " WHERE o.deleted_at IS NULL AND o.id <> tags.id)")
         query = (query or "").strip()
         if query:
             like = _like(norm_tag(query) or query)
@@ -234,20 +246,24 @@ class TagStore:
             "category": f"{cat} {d}, {by_name}",
             "implies": f"json_array_length(implies) {d}, {by_name}",
             "aliases": f"json_array_length(aliases) {d}, {by_name}",
+            "wiki": f"(TRIM(wiki) <> '') {d}, {by_name}",
             "updated": f"updated_at {d}, {by_name}",
         }.get(sort, by_name)
 
     def search(self, query: str = "", category: str = "all", sort: str = "name",
-               descending: bool = False, limit: int = 20, offset: int = 0) -> list[dict[str, Any]]:
-        where, args = self._where(query, category)
+               descending: bool = False, limit: int = 20, offset: int = 0,
+               implies: str = "any", wiki: str = "any",
+               synonym: str = "any") -> list[dict[str, Any]]:
+        where, args = self._where(query, category, implies, wiki, synonym)
         with self._lock:
             rows = self._con.execute(
                 f"SELECT * FROM tags WHERE {where} ORDER BY {self._order(sort, descending)} "
                 "LIMIT ? OFFSET ?", (*args, limit, offset)).fetchall()
             return [self._full(r) for r in rows]
 
-    def count(self, query: str = "", category: str = "all") -> int:
-        where, args = self._where(query, category)
+    def count(self, query: str = "", category: str = "all", implies: str = "any",
+              wiki: str = "any", synonym: str = "any") -> int:
+        where, args = self._where(query, category, implies, wiki, synonym)
         with self._lock:
             return self._con.execute(f"SELECT COUNT(*) FROM tags WHERE {where}",
                                      args).fetchone()[0]
@@ -259,9 +275,10 @@ class TagStore:
         return {r["category"]: r["n"] for r in rows}
 
     def rank(self, tag_id: int, query: str = "", category: str = "all", sort: str = "name",
-             descending: bool = False) -> int:
+             descending: bool = False, implies: str = "any", wiki: str = "any",
+             synonym: str = "any") -> int:
         """0-based position of a tag in the `search()` order."""
-        where, args = self._where(query, category)
+        where, args = self._where(query, category, implies, wiki, synonym)
         with self._lock:
             ids = [r[0] for r in self._con.execute(
                 f"SELECT id FROM tags WHERE {where} ORDER BY {self._order(sort, descending)}",
@@ -295,10 +312,12 @@ class TagStore:
         """name -> implied names (synonyms resolved to the real tag name)."""
         rows = self._con.execute(
             "SELECT id, name, aliases, implies FROM tags WHERE deleted_at IS NULL").fetchall()
+        names = {r["name"] for r in rows}
         alias_to_name = {}
         for r in rows:
             for a in json.loads(r["aliases"]):
-                alias_to_name[a] = r["name"]
+                if a not in names:                # a tag of its own keeps its own name
+                    alias_to_name[a] = r["name"]
         graph: dict[str, list[str]] = {}
         for r in rows:
             if r["id"] == exclude_id:
@@ -311,17 +330,15 @@ class TagStore:
         name = snap["name"]
         rows = self._con.execute(
             "SELECT id, name, aliases FROM tags WHERE deleted_at IS NULL").fetchall()
-        taken_names = {r["name"]: r["id"] for r in rows if r["id"] != tag_id}
+        # Two tags may list each other as synonyms (that is what a synonym between tags is):
+        # a synonym can therefore also be a tag of its own. What stays forbidden is the same
+        # name being a synonym of two different tags.
         taken_alias = {}
         for r in rows:
             if r["id"] != tag_id:
                 for a in json.loads(r["aliases"]):
                     taken_alias[a] = r["name"]
-        if name in taken_alias:
-            raise TagError(f"'{name}' is already a synonym of '{taken_alias[name]}'.")
         for a in snap["aliases"]:
-            if a in taken_names:
-                raise TagError(f"Synonym '{a}' is already a tag of its own.")
             if a in taken_alias:
                 raise TagError(f"Synonym '{a}' already belongs to '{taken_alias[a]}'.")
         own = {name, *snap["aliases"]}
@@ -330,9 +347,10 @@ class TagStore:
                 raise TagError(f"A tag cannot imply itself ('{i}').")
         # loop check: can any implied tag lead back to this one?
         graph = self._graph(exclude_id=tag_id)
+        all_names = {r["name"] for r in rows}
         alias_to_name = {a: n for n, al in
                          ((r["name"], json.loads(r["aliases"])) for r in rows
-                          if r["id"] != tag_id) for a in al}
+                          if r["id"] != tag_id) for a in al if a not in all_names}
         todo = [alias_to_name.get(i, i) for i in snap["implies"]]
         seen: set[str] = set()
         while todo:

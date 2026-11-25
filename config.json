@@ -90,8 +90,8 @@
       "wait-min": 0
     },
     "e621": {
-      "username": null,
-      "password": null,
+      "username": "UnknownUserrr",
+      "password": "kC58jxhHsVppVNhs284uZcVa",
       "directory": ""
     },
     "exhentai": {
@@ -234,6 +234,7 @@
       "cookies": "./cookies/pawchive.txt",
       "browser": "chrome",
       "sleep": 5,
+      "sleep-429": 30,
       "user-agent": "gallery-dl/1.32.9 (by brooki)"
     },
     "pillowfort": {

@@ -109,6 +109,7 @@ class FileDB:
             CREATE INDEX IF NOT EXISTS idx_am_site     ON artists_media(site);
             CREATE INDEX IF NOT EXISTS idx_am_status   ON artists_media(upload_status);
             CREATE INDEX IF NOT EXISTS idx_am_filepath ON artists_media(filepath);
+            CREATE INDEX IF NOT EXISTS idx_am_filename ON artists_media(filename);
             CREATE INDEX IF NOT EXISTS idx_ff_fandom   ON fanfiction(fandom);
             CREATE INDEX IF NOT EXISTS idx_ff_status   ON fanfiction(status);
         """)

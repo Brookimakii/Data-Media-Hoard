@@ -36,6 +36,7 @@ from core.download import DownloadController
 from core.download_progress import Bar, RunProgress
 from core.file_db import get_db
 from core.jobs import build_jobs, build_run_summary
+from ui.placement import center_over
 from ui.artists_page import _Button
 from ui.sources_panel import SourcesPanel
 from ui.taskbar import (
@@ -299,6 +300,9 @@ class DownloaderPage(tk.Frame):
 
     def toggle_logs(self) -> None:
         if self._log_win.state() == "withdrawn":
+            if not getattr(self, "_log_placed", False):       # first time: over this window
+                self._log_placed = True
+                center_over(self._log_win, self.winfo_toplevel())
             self._log_win.deiconify()
             self._log.see("end")
             # The click that pressed the button is still being handled by the main window,

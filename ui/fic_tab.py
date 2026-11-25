@@ -24,6 +24,7 @@ from core.fic_tracker import (
     update_fic_meta, save_yaml_meta,
 )
 from core.catalogue import load_config
+from ui.placement import center_over
 from ui.scroll import register_scroll_canvas, set_scroll_enabled
 from ui.theme import (
     ACCENT, ACCENT2, BG, BORDER, ENTRY_BG, FG, FG_DIM,
@@ -250,6 +251,7 @@ def build_fic_tracker(parent: tk.Frame) -> None:
         dialog.title("Choose Fandom")
         dialog.configure(bg=PANEL)
         dialog.resizable(False, False)
+        dialog.after_idle(lambda: center_over(dialog, scroll_frame))
         result: list[str] = ["Unknown"]
 
         tk.Label(dialog, text="Fandom for this work:",
@@ -657,6 +659,7 @@ def build_fic_tracker(parent: tk.Frame) -> None:
         win.title("gallery-dl output")
         win.geometry("800x500")
         win.configure(bg=ENTRY_BG)
+        center_over(win, root_w)
         _raw_win[0] = win
 
         txt = tk.Text(win, bg="#0a0a10", fg=FG_DIM,

@@ -68,6 +68,8 @@ def create_app(root: tk.Tk | None = None, on_progress=None) -> tk.Tk:
 
     if root is None:
         root = tk.Tk()
+        from ui.theme import install_dropdown_theme
+        install_dropdown_theme(root)
     root.title("Booru Manager")
     root.geometry("980x780")
     root.configure(bg=BG)

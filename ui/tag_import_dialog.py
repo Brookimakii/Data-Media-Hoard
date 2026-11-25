@@ -23,6 +23,7 @@ import tkinter as tk
 from typing import Callable
 
 from core import tag_import as ti
+from ui.placement import center_over
 from ui.artists_page import _Button, _entry
 from ui.theme import (
     ACCENT, BORDER, COLOR_FAIL, COLOR_OK, ENTRY_BG, FG, FG_DIM, FONT_BTN, FONT_SUB, PANEL, SEL_BG,
@@ -43,6 +44,7 @@ def open_tag_import(parent: tk.Misc, image_name: str, source_url: str, image_pat
     win.geometry("640x460")
     win.minsize(480, 320)
     win.transient(parent.winfo_toplevel())
+    center_over(win, parent)
 
     result: ti.ImportedTags | None = None
     ticked: dict[str, bool] = {}

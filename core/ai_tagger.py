@@ -301,7 +301,17 @@ class ScoreStore:
                 (str(path), self._key, mtime, size, json.dumps(scores)))
 
     def has(self, path: str | Path) -> bool:
-        return self.get(path) is not None
+        """Analysed already (and the file unchanged since)? Cheap: the scores are not parsed."""
+        path = Path(path)
+        try:
+            stamp = self._stamp(path)
+        except OSError:
+            return False
+        with self._lock:
+            row = self._con.execute(
+                "SELECT mtime_ns, size FROM ai_scores WHERE filepath=? AND model=?",
+                (str(path), self._key)).fetchone()
+        return row is not None and (row[0], row[1]) == stamp
 
     def count(self) -> int:
         with self._lock:
@@ -320,9 +330,11 @@ def scores_for(tagger: AITagger, cache: ScoreStore, path: str | Path) -> dict[st
 
 def score_many(tagger: AITagger, cache: ScoreStore, paths: list[Path],
                progress: Callable[[int, int], None] | None = None,
-               cancel: Callable[[], bool] | None = None) -> tuple[int, list[tuple[str, str]]]:
-    """Analyse images that have no scores yet (blocking). -> (analysed, [(path, error)])."""
-    todo = [p for p in paths if not cache.has(p)]
+               cancel: Callable[[], bool] | None = None,
+               force: bool = False) -> tuple[int, list[tuple[str, str]]]:
+    """Analyse images (blocking), skipping those that already have scores unless `force`.
+    -> (analysed, [(path, error)])."""
+    todo = list(paths) if force else [p for p in paths if not cache.has(p)]
     errors: list[tuple[str, str]] = []
     done = 0
     for n, p in enumerate(todo, 1):

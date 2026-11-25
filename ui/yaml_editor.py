@@ -23,6 +23,7 @@ from typing import Any, Callable
 
 import yaml
 
+from ui.placement import center_over
 from ui.theme import (
     ACCENT, ACCENT2, BG, BORDER, ENTRY_BG, FG, FG_DIM,
     FONT_BODY, FONT_BOLD, FONT_BTN, FONT_HEAD, FONT_MONO,
@@ -1010,6 +1011,7 @@ def open_yaml_editor(
     win.configure(bg=BG)
     win.minsize(760, 540)
     win.transient(root)     # stay on top of / tied to the main window
+    center_over(win, root)
     win.grab_set()          # makes click/keyboard modal
     _OPEN_WINDOW = win
 

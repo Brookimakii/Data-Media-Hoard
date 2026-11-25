@@ -17,6 +17,7 @@ Tag file layout:
 from __future__ import annotations
 
 import json
+import os
 import logging
 import re
 from pathlib import Path
@@ -66,6 +67,11 @@ def _get_nested(tree: dict, parts: list[str]) -> int | None:
 
 
 def _path_to_parts(base: Path, file: Path) -> list[str]:
+    # Comparing the parts is several times faster than Path.relative_to (called for every
+    # file of a scan); a different spelling (e.g. letter case on Windows) falls back to it.
+    bp, fp = base.parts, file.parts
+    if fp[:len(bp)] == bp:
+        return list(fp[len(bp):])
     return list(file.relative_to(base).parts)
 
 
@@ -166,13 +172,51 @@ def scan_upload_folder(folder: str | Path, dnu_registry: UploadedDNU,
 
 # ── Tag file lookup ────────────────────────────────────────────────────────────
 
-def find_tag_file(image_path: Path, base: Path) -> Path | None:
+class TagFileIndex:
+    """Every `*.txt` below `base`, read from disk ONCE (one directory walk).
+
+    find_tag_file() searches the tree again for every single image (and, for an image without
+    a tag file, the whole download folder); with a few thousand images that is minutes. Use
+    this when many images are asked about, e.g. to filter by "has tags".
+    """
+
+    def __init__(self, base: str | Path) -> None:
+        self._dirs: dict[str, list[str]] = {}
+        for dirpath, _dirs, files in os.walk(base):
+            for name in files:
+                if name.lower().endswith(".txt"):
+                    self._dirs.setdefault(name, []).append(dirpath)
+
+    def find(self, image_path: Path, base: Path) -> Path | None:
+        """Same answer as find_tag_file: the nearest `<stem>.txt`, looking in the image's
+        folder (and below), then one folder higher each time, up to `base`."""
+        target = image_path.stem + ".txt"
+        cands = self._dirs.get(target)
+        if not cands:
+            return None
+        cur = os.fspath(image_path.parent)
+        stop = os.fspath(base)
+        while True:
+            pre = cur + os.sep
+            near = [d for d in cands if d == cur or d.startswith(pre)]
+            if near:
+                return Path(min(near, key=lambda d: d.count(os.sep))) / target
+            parent = os.path.dirname(cur)
+            if cur == stop or parent == cur:
+                return None
+            cur = parent
+
+
+def find_tag_file(image_path: Path, base: Path, index: "TagFileIndex | None" = None) -> Path | None:
     """
     Search for {image_stem}.txt by walking up the directory tree.
 
     Start from the image's parent directory and search recursively at each
     level. Move one folder higher on each failed attempt. Stop at base.
+    `index`: a TagFileIndex, to answer without searching the disk again.
     """
+    if index is not None:
+        return index.find(image_path, base)
     target  = image_path.stem + ".txt"
     current = image_path.parent
 
@@ -199,7 +243,7 @@ def expected_tag_path(image_path: Path, base: Path) -> str:
     return f"{image_path.stem}.txt  (searched under {artist_folder})"
 
 
-def read_tag_file(image_path: Path, base: Path) -> list[str]:
+def read_tag_file(image_path: Path, base: Path, index: "TagFileIndex | None" = None) -> list[str]:
     """
     Read the tag file for an image.
     Prepends the artist name (first directory below base).
@@ -212,7 +256,7 @@ def read_tag_file(image_path: Path, base: Path) -> list[str]:
     except ValueError:
         artist = None
 
-    tag_file = find_tag_file(image_path, base)
+    tag_file = find_tag_file(image_path, base, index)
 
     if tag_file is None:
         return [artist] if artist else []

@@ -101,3 +101,34 @@ def style_scale(scale, length: int | None = None) -> None:
     if length:
         opts["length"] = length
     scale.config(**opts)
+
+
+def install_dropdown_theme(root) -> None:
+    """Dark, flat drop-down lists (OptionMenu popups, menus, ttk combobox lists) instead of the
+    bare white system ones. Call once right after creating the root window, BEFORE any widget:
+    the option database is read when a widget is created."""
+    ui = FONT_BTN[0]
+    for opt, value in (
+        ("*Menu.background", ENTRY_BG), ("*Menu.foreground", FG),
+        ("*Menu.activeBackground", ACCENT), ("*Menu.activeForeground", BTN_FG),
+        ("*Menu.selectColor", ACCENT2), ("*Menu.borderWidth", 1), ("*Menu.activeBorderWidth", 0),
+        ("*Menu.relief", "solid"), ("*Menu.font", (ui, 10)),
+        ("*TCombobox*Listbox.background", ENTRY_BG), ("*TCombobox*Listbox.foreground", FG),
+        ("*TCombobox*Listbox.selectBackground", ACCENT),
+        ("*TCombobox*Listbox.selectForeground", BTN_FG), ("*TCombobox*Listbox.font", (ui, 10)),
+    ):
+        root.option_add(opt, value)
+
+
+def color_menu_entries(menu, colors: dict[str, str]) -> None:
+    """Give drop-down entries their own text colour: `colors` maps an entry label (or the label's
+    first word) to a colour, e.g. the tag types."""
+    for i in range(menu.index("end") + 1 if menu.index("end") is not None else 0):
+        try:
+            label = menu.entrycget(i, "label")
+        except Exception:                                # noqa: BLE001  (separator)
+            continue
+        color = colors.get(label) or colors.get(label.split()[0] if label.split() else "")
+        if color:
+            menu.entryconfigure(i, foreground=color, activeforeground=color,
+                                activebackground=SEL_BG)

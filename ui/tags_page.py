@@ -20,17 +20,22 @@ pulls tags (with synonyms, implications and wiki) from the server. The login liv
 from __future__ import annotations
 
 import math
+import queue
+import threading
 import tkinter as tk
 from tkinter import messagebox, ttk
 from typing import Callable
 
 from core.file_db import get_db
+from core.tag_lookup import SOURCES, TagInfo, lookup, settings_for
 from core.tag_store import CATEGORIES, SORTS, TagError, TagStore
 from core.tag_sync import TagSync
+from ui.placement import center_over
 from ui import back_stack
 from ui.autocomplete import Autocomplete
 from ui.artists_page import _Button, _caption, _entry, _local_time, _text
 from ui.theme import (
+    color_menu_entries,
     ACCENT, ACCENT2, BORDER, COLOR_FAIL, COLOR_OK, ENTRY_BG, FG, FG_DIM, FONT_BTN,
     FONT_SUB, PANEL, SEL_BG,
 )
@@ -41,11 +46,14 @@ _ROW_GAP = 4
 _HIST_ROWS = 6
 
 # Column layout of the list (fractions of the row width)
-_COL_NAME = (0.00, 0.25)
-_COL_TYPE = (0.25, 0.11)
-_COL_SYN = (0.36, 0.22)
-_COL_IMP = (0.58, 0.23)
-_COL_SYNC = (0.81, 0.19)
+_COL_NAME = (0.00, 0.22)
+_COL_TYPE = (0.22, 0.10)
+_COL_SYN = (0.32, 0.20)
+_COL_IMP = (0.52, 0.21)
+_COL_WIKI = (0.73, 0.07)
+_COL_SYNC = (0.80, 0.13)
+_HAS = (("any", "All"), ("with", "With"), ("without", "Without"))
+_SYN = (("any", "All"), ("with", "Only synonyms"), ("without", "Hide synonyms"))
 
 _AMBER = "#d9a441"
 _POLL_MS = 400
@@ -84,10 +92,14 @@ class TagsPage(tk.Frame):
         self._page_no = 0
         self._page_size = 10
         self._category = "all"
+        self._implies = "any"                # list filters: any | with | without
+        self._wiki = "any"
+        self._synonym = "any"                # tags that are a synonym of another tag
         self._sort = "name"
         self._desc = False
         self._loaded_raw: tuple = ()
         self._dirty = False
+        self._edit_from_list = False
         self._msg_job: str | None = None
         self._view_name = "list"
         self._trail: list[int] = []          # tags visited through links (for Back)
@@ -131,8 +143,8 @@ class TagsPage(tk.Frame):
         self._trail.clear()
         if focus_id is not None:
             self._page_no = self._store.rank(
-                focus_id, self._q.get(), self._category, self._sort, self._desc
-            ) // self._page_size
+                focus_id, self._q.get(), self._category, self._sort, self._desc,
+                self._implies, self._wiki, self._synonym) // self._page_size
         self._refresh_list()
         self._show("list")
 
@@ -171,7 +183,7 @@ class TagsPage(tk.Frame):
             if self._sync is not None:
                 cfg = self._sync.settings()
                 if not cfg.configured:
-                    parts.append("Push is off: set the server login in ⚙ (top right).")
+                    parts.append("Push is off: set your login in 🔗 Personal booru (main menu).")
                 elif not cfg.auto_push:
                     parts.append("Auto-push is off.")
         self._hint.config(text="    ".join(parts))
@@ -197,13 +209,32 @@ class TagsPage(tk.Frame):
     def _update_sync_ui(self) -> None:
         if self._sync is None:
             return
-        failed = self._store.sync_summary()["failed"]
+        summary = self._store.sync_summary()
+        failed = summary["failed"]
         if failed:
             self._btn_retry_all.config(text=f"⟳  Retry {failed} failed")
             if not self._btn_retry_all.winfo_ismapped():
-                self._btn_retry_all.pack(side="left")
+                self._btn_retry_all.pack(side="left", padx=(0, 8))
         else:
             self._btn_retry_all.pack_forget()
+        # auto-push off: this is how the pending tags go up, all in one bulk request
+        cfg = self._sync.settings()
+        pending = summary["pending"]
+        if pending and cfg.configured and not cfg.auto_push:
+            self._btn_push_all.config(text=f"⇧  Push {pending} pending")
+            if not self._btn_push_all.winfo_ismapped():
+                self._btn_push_all.pack(side="left", padx=(0, 8))
+        else:
+            self._btn_push_all.pack_forget()
+
+    def _push_all(self) -> None:
+        """Send every pending tag now; synonyms / implications go in ONE bulk request."""
+        if self._sync is None:
+            return
+        n = self._sync.push_now()
+        self._say(f"Pushing {n} tag(s) to the server…" if n else "Nothing to push.")
+        self._refresh_list()
+        self._update_sync_ui()
 
     def _retry_all(self) -> None:
         if self._sync is not None and self._sync.retry_failed():
@@ -216,7 +247,7 @@ class TagsPage(tk.Frame):
         if self._sync is None or self._selected is None:
             return
         if not self._sync.settings().configured:
-            self._say("Set the server URL, username and API key in the ⚙ settings first.",
+            self._say("Set the server URL, username and API key in 🔗 Personal booru (main menu) first.",
                       error=True)
             return
         self._sync.update(self._selected)
@@ -312,6 +343,7 @@ class TagsPage(tk.Frame):
         self._retry_row = tk.Frame(view, bg=PANEL)
         self._retry_row.pack(side="top", fill="x", padx=24, pady=(0, 8), after=bar)
         self._btn_retry_all = _Button(self._retry_row, "", self._retry_all, "danger")
+        self._btn_push_all = _Button(self._retry_row, "", self._push_all, "primary")
         sort = tk.Frame(self._retry_row, bg=PANEL)
         sort.pack(side="right")
         tk.Label(sort, text="Sort by", bg=PANEL, fg=FG_DIM, font=(_UI, 9)).pack(side="left", padx=(0, 6))
@@ -322,16 +354,24 @@ class TagsPage(tk.Frame):
         self._btn_dir = _Button(sort, "▲", self._flip_dir)
         self._btn_dir.pack(side="left", padx=(6, 0))
 
-        # Type chips
+        # Filters: type (with counts), implications, wiki
         self._chips_bar = tk.Frame(view, bg=PANEL)
         self._chips_bar.pack(side="top", fill="x", padx=24, pady=(0, 8))
-        self._chips: dict[str, tk.Label] = {}
-        for key in ("all", *CATEGORIES):
-            chip = tk.Label(self._chips_bar, text=key, bg=ENTRY_BG, fg=FG, font=(_UI, 9, "bold"),
-                            padx=10, pady=4, cursor="hand2")
-            chip.pack(side="left", padx=(0, 6))
-            chip.bind("<Button-1>", lambda _e, k=key: self._set_category(k))
-            self._chips[key] = chip
+        self._v_type_f = tk.StringVar(value="All types")
+        self._type_labels: dict[str, str] = {}
+        self._type_menu = self._filter_menu("Type", self._v_type_f, 18)
+        self._v_imp_f = tk.StringVar(value="All")
+        self._v_wiki_f = tk.StringVar(value="All")
+        imp = self._filter_menu("Implications", self._v_imp_f, 9, [l for _k, l in _HAS])
+        wik = self._filter_menu("Wiki", self._v_wiki_f, 9, [l for _k, l in _HAS])
+        self._v_syn_f = tk.StringVar(value="All")
+        syn = self._filter_menu("Synonym of another", self._v_syn_f, 13, [l for _k, l in _SYN])
+        for menu, var, attr, opts in ((imp, self._v_imp_f, "_implies", _HAS),
+                                      (wik, self._v_wiki_f, "_wiki", _HAS),
+                                      (syn, self._v_syn_f, "_synonym", _SYN)):
+            for i, (key, label) in enumerate(opts):
+                menu["menu"].entryconfigure(i, command=lambda v=var, k=key, l=label, a=attr:
+                                            self._set_filter(v, l, a, k))
 
         pager = tk.Frame(view, bg=PANEL)
         pager.pack(side="bottom", fill="x", padx=24, pady=(8, 8))
@@ -346,7 +386,7 @@ class TagsPage(tk.Frame):
         head.pack(side="top", fill="x", padx=24)
         for title, (x, w) in (("NAME", _COL_NAME), ("TYPE", _COL_TYPE),
                               ("SYNONYMS", _COL_SYN), ("IMPLIES", _COL_IMP),
-                              ("SERVER", _COL_SYNC)):
+                              ("WIKI", _COL_WIKI), ("SERVER", _COL_SYNC)):
             tk.Label(head, text=title, bg=PANEL, fg=FG_DIM, font=(_UI, 8, "bold"), anchor="w",
                      padx=14).place(relx=x, rely=0, relwidth=w, relheight=1)
         self._count = tk.Label(head, text="", bg=PANEL, fg=FG_DIM, font=(_UI, 8), anchor="e")
@@ -357,6 +397,22 @@ class TagsPage(tk.Frame):
         self._rows.pack_propagate(False)
         self._rows.bind("<Configure>", self._on_rows_resize)
 
+    def _filter_menu(self, title: str, var: tk.StringVar, width: int,
+                     labels: list[str] | None = None) -> tk.OptionMenu:
+        tk.Label(self._chips_bar, text=title, bg=PANEL, fg=FG_DIM, font=(_UI, 9)
+                 ).pack(side="left", padx=(0, 6))
+        m = tk.OptionMenu(self._chips_bar, var, *(labels or ["All types"]))
+        m.config(bg=ENTRY_BG, fg=FG, activebackground=ACCENT, activeforeground=FG,
+                 highlightthickness=0, relief="flat", font=(_UI, 9), width=width, anchor="w")
+        m.pack(side="left", padx=(0, 16))
+        return m
+
+    def _set_filter(self, var: tk.StringVar, label: str, attr: str, key: str) -> None:
+        var.set(label)
+        setattr(self, attr, key)
+        self._page_no = 0
+        self._refresh_list()
+
     def _on_rows_resize(self, e: tk.Event) -> None:
         size = max(3, e.height // (_ROW_H + _ROW_GAP))
         if size != self._page_size:
@@ -364,30 +420,34 @@ class TagsPage(tk.Frame):
             self.after_idle(self._refresh_list)
 
     def _refresh_chips(self) -> None:
+        """Rebuild the Type menu: every type with how many tags it has."""
         counts = self._store.category_counts()
-        total = sum(counts.values())
-        for key, chip in self._chips.items():
-            n = total if key == "all" else counts.get(key, 0)
-            on = key == self._category
-            color = FG if key == "all" else TYPE_COLOR[key]
-            chip.config(text=f"{key}  {n}", bg=SEL_BG if on else ENTRY_BG,
-                        fg=color if (on or n) else FG_DIM,
-                        highlightthickness=1, highlightbackground=color if on else ENTRY_BG)
+        entries = [("all", f"All types  {sum(counts.values())}")]
+        entries += [(c, f"{c}  {counts.get(c, 0)}") for c in CATEGORIES]
+        menu = self._type_menu["menu"]
+        menu.delete(0, "end")
+        for key, label in entries:
+            menu.add_command(label=label, command=lambda k=key: self._set_category(k))
+        self._v_type_f.set(dict(entries)[self._category])
+        color_menu_entries(menu, {"All": FG, **TYPE_COLOR})
 
     def _refresh_list(self) -> None:
         query = self._q.get()
-        total = self._store.count(query, self._category)
+        total = self._store.count(query, self._category, self._implies, self._wiki, self._synonym)
         pages = max(1, math.ceil(total / self._page_size))
         self._page_no = max(0, min(self._page_no, pages - 1))
         rows = self._store.search(query, self._category, self._sort, self._desc,
-                                  self._page_size, self._page_no * self._page_size)
+                                  self._page_size, self._page_no * self._page_size,
+                                  self._implies, self._wiki, self._synonym)
         for w in self._rows.winfo_children():
             w.destroy()
         busy = self._sync.syncing_ids() if self._sync is not None else set()
         for tag in rows:
             self._add_row(tag, busy)
         if not rows:
-            msg = ("No match." if query.strip() or self._category != "all" else
+            narrowed = query.strip() or self._category != "all" or \
+                self._implies != "any" or self._wiki != "any" or self._synonym != "any"
+            msg = ("No match." if narrowed else
                    "No tags yet.\nClick “＋ Add tag”.")
             tk.Label(self._rows, text=msg, bg=PANEL, fg=FG_DIM, font=FONT_SUB,
                      justify="center").pack(pady=40)
@@ -408,6 +468,8 @@ class TagsPage(tk.Frame):
             (t["category"], _COL_TYPE, TYPE_COLOR[t["category"]], (_UI, 10)),
             (_summary(t["aliases"]), _COL_SYN, FG_DIM, (_UI, 10)),
             (_summary(t["implies"]), _COL_IMP, FG_DIM, (_UI, 10)),
+            ("✓" if t["wiki"].strip() else "–", _COL_WIKI,
+             COLOR_OK if t["wiki"].strip() else FG_DIM, (_UI, 11, "bold")),
         ]
         if self._sync is not None:
             st_text, _long, st_color = self._status_of(t, busy)
@@ -417,6 +479,12 @@ class TagsPage(tk.Frame):
             lbl = tk.Label(row, text=text, bg=ENTRY_BG, fg=fg, font=font, anchor="w", padx=14)
             lbl.place(relx=x, rely=0, relwidth=w, relheight=1)
             labels.append(lbl)
+        edit = tk.Label(row, text="✎", bg=ENTRY_BG, fg=ACCENT2, font=(_UI, 13), cursor="hand2",
+                        padx=6)
+        edit.place(relx=1.0, rely=0.5, anchor="e", x=-8)
+        edit.bind("<Button-1>", lambda _e, i=t["id"]: (self._edit_tag(i), "break")[1])
+        edit.bind("<Enter>", lambda _e: edit.config(fg=FG))
+        edit.bind("<Leave>", lambda _e: edit.config(fg=ACCENT2))
         widgets = (row, *labels)
         for w in widgets:
             w.bind("<Button-1>", lambda _e, i=t["id"]: self._open_detail(i))
@@ -439,7 +507,7 @@ class TagsPage(tk.Frame):
     def _on_sort(self) -> None:
         label = self._v_sort.get()
         self._sort = next((k for k, v in SORTS.items() if v == label), "name")
-        self._desc = self._sort in ("implies", "aliases", "updated")   # biggest / newest first
+        self._desc = self._sort in ("implies", "aliases", "wiki", "updated")   # biggest / newest first
         self._page_no = 0
         self._refresh_list()
 
@@ -452,8 +520,10 @@ class TagsPage(tk.Frame):
 
     def _add(self, name: str = "") -> None:
         self._selected = None
+        self._edit_from_list = False
         self._f_title.config(text="New tag")
         self._btn_save.config(text="Create")
+        self._btn_another.pack(side="left", padx=(8, 0), before=self._btn_cancel)
         self._fill(name=name, type_=self._category if self._category != "all" else "general")
         self._show("form")
         self._e_name.focus_set()
@@ -483,7 +553,7 @@ class TagsPage(tk.Frame):
         self._btn_back = _Button(head, "‹  Tags", self._back)
         self._btn_back.pack(side="left")
         _Button(head, "Delete", self._delete, "danger").pack(side="right")
-        _Button(head, "✎  Edit", self._edit, "primary").pack(side="right", padx=(0, 8))
+        _Button(head, "✎  Edit", lambda: self._edit_tag(self._selected, False), "primary").pack(side="right", padx=(0, 8))
         self._btn_update = _Button(head, "⇧  Update", self._update_one)   # push this tag only
         self._btn_update.pack(side="right", padx=(0, 8))
         _Button(head, "History", self._open_history).pack(side="right", padx=(0, 8))
@@ -618,12 +688,22 @@ class TagsPage(tk.Frame):
         else:
             self._go_list(self._selected)
 
+    def _edit_tag(self, tag_id: int | None, from_list: bool = True) -> None:
+        """✎ in the list: straight to the edit form (Cancel comes back to the list)."""
+        if tag_id is None:
+            return
+        self._selected = tag_id
+        self._edit_from_list = from_list
+        self._edit()
+
     def _edit(self) -> None:
         if self._selected is None:
             return
         t = self._store.get(self._selected)
         self._f_title.config(text=f"Edit  ·  {t['name']}")
         self._btn_save.config(text="Save")
+        self._btn_another.pack_forget()
+
         self._fill(t["name"], t["category"], ", ".join(t["aliases"]),
                    ", ".join(t["implies"]), t["wiki"])
         self._show("form")
@@ -674,7 +754,11 @@ class TagsPage(tk.Frame):
         buttons.pack(side="bottom", fill="x", padx=24, pady=(10, 8))
         self._btn_save = _Button(buttons, "Create", self._save, "primary")
         self._btn_save.pack(side="left")
-        _Button(buttons, "Cancel", self._cancel).pack(side="left", padx=(8, 0))
+        self._btn_another = _Button(buttons, "Create another", lambda: self._save(another=True))
+        self._btn_cancel = _Button(buttons, "Cancel", self._cancel)
+        self._btn_cancel.pack(side="left", padx=(8, 0))
+        _Button(buttons, "⇩  Fetch from a booru…", self._open_lookup
+                ).pack(side="right")
 
         body = tk.Frame(view, bg=PANEL)
         body.pack(fill="both", expand=True, padx=24)
@@ -696,6 +780,7 @@ class TagsPage(tk.Frame):
                          highlightthickness=1, highlightbackground=BORDER, relief="flat",
                          font=(_UI, 10), width=11, anchor="w")
         type_menu.pack(pady=(0, 0))
+        color_menu_entries(type_menu["menu"], TYPE_COLOR)
 
         _caption(body, "Synonyms (comma separated)").pack(fill="x")
         self._e_alias = _entry(body, self._v_alias)
@@ -755,10 +840,11 @@ class TagsPage(tk.Frame):
     def _check_dirty(self) -> None:
         self._dirty = self._raw() != self._loaded_raw
         self._btn_save.set_enabled(self._dirty)
+        self._btn_another.set_enabled(self._dirty)
 
-    def _save(self) -> bool:
+    def _save(self, another: bool = False) -> bool:
         if not self._dirty and self._selected is not None:
-            self._open_detail(self._selected)
+            self._go_list(self._selected)
             return True
         try:
             if self._selected is None:
@@ -773,19 +859,53 @@ class TagsPage(tk.Frame):
         self._dirty = False
         self._trail.clear()
         self._kick()
-        self._open_detail(tag_id)
+        if self._selected is None:
+            made = self._v_name.get().strip()
+            if another:                                   # stay on an empty creation form
+                self._fill(type_=self._v_type.get())
+                self._e_name.focus_set()
+                self._say(f"Created '{made}'. Next one:")
+            else:                                         # back to the list, on the new tag
+                self._go_list(tag_id)
+                self._say(f"Created '{made}'.")
+            return True
+        self._go_list(tag_id)                 # saved an edit: back to the list
         self._say(note)
         return True
+
+    # ── Fetch the form's data from a booru ────────────────────────────────────
+
+    def _open_lookup(self) -> None:
+        _LookupDialog(self, self._v_name.get(), self._sync.settings()
+                      if self._sync is not None else None, self._apply_lookup)
+
+    def _apply_lookup(self, info: TagInfo, pick: dict[str, bool]) -> None:
+        """Copy the ticked parts of a lookup into the form (the dirty check sees them)."""
+        def merged(cur: str, new: list[str]) -> str:
+            have = [x.strip() for x in cur.split(",") if x.strip()]
+            return ", ".join(have + [n for n in new if n not in have])
+        if pick.get("type"):
+            self._v_type.set(info.category)
+        if pick.get("aliases"):
+            self._v_alias.set(merged(self._v_alias.get(), info.aliases))
+        if pick.get("implies"):
+            self._v_implies.set(merged(self._v_implies.get(), info.implies))
+        if pick.get("wiki"):
+            self._t_wiki.delete("1.0", "end")
+            self._t_wiki.insert("1.0", info.wiki)
+        self._check_dirty()
+        self._say("Fetched data put in the form — review it, then " +
+                  ("Create." if self._selected is None else "Save."))
 
     def _cancel(self) -> None:
         if self._dirty and not messagebox.askyesno(
                 "Discard changes", "Discard your changes?", parent=self):
             return
         self._dirty = False
-        if self._selected is not None:
-            self._open_detail(self._selected)
+        if self._selected is None or self._edit_from_list:
+            self._go_list(self._selected)
         else:
-            self._go_list()
+            self._open_detail(self._selected)
 
 
 # ── Fetch dialog ──────────────────────────────────────────────────────────────
@@ -826,10 +946,7 @@ class _FetchDialog(tk.Toplevel):
         e.focus_set()
 
         self.update_idletasks()
-        top = page.winfo_toplevel()
-        x = top.winfo_rootx() + (top.winfo_width() - self.winfo_width()) // 2
-        y = top.winfo_rooty() + (top.winfo_height() - self.winfo_height()) // 3
-        self.geometry(f"+{max(0, x)}+{max(0, y)}")
+        center_over(self, page)
 
     def _go(self) -> None:
         try:
@@ -839,6 +956,145 @@ class _FetchDialog(tk.Toplevel):
         pattern = self._v_pattern.get().strip() or "*"
         self.destroy()
         self._on_fetch(pattern, limit)
+
+
+# ── Lookup dialog (one tag, read from a booru) ───────────────────────────────
+
+class _LookupDialog(tk.Toplevel):
+    """Read the current tag from e621 / Danbooru / my booru and pick what to copy."""
+
+    def __init__(self, page: TagsPage, name: str, mine, on_apply) -> None:
+        super().__init__(page)
+        from core.booru_settings import BooruSettings
+        self._mine = mine or BooruSettings()
+        self._on_apply = on_apply
+        self._info: TagInfo | None = None
+        self._q: queue.Queue = queue.Queue()
+        self._busy = False
+        self.title("Fetch from a booru")
+        self.configure(bg=PANEL)
+        self.transient(page.winfo_toplevel())
+        self.bind("<Escape>", lambda _e: self.destroy())
+
+        tk.Label(self, text="Fetch from a booru", bg=PANEL, fg=FG, font=(_UI, 14, "bold"),
+                 anchor="w").pack(fill="x", padx=20, pady=(16, 2))
+        mine_url = (self._mine.server or "").strip() or "no server set"
+        tk.Label(self, text="Only READS the tag from the booru chosen below — nothing is sent\n"
+                            "to it. Your tags are still uploaded to your personal booru:\n"
+                            f"{mine_url}", bg=PANEL, fg=FG_DIM, font=FONT_SUB,
+                 anchor="w", justify="left").pack(fill="x", padx=20, pady=(0, 10))
+
+        self._v_name = tk.StringVar(value=name)
+        self._v_src = tk.StringVar(value="e621")
+        self._v_url = tk.StringVar()
+        _caption(self, "Tag name").pack(fill="x", padx=20)
+        e = _entry(self, self._v_name)
+        e.pack(fill="x", padx=20, pady=(0, 8), ipady=4)
+        _caption(self, "Booru").pack(fill="x", padx=20)
+        src = tk.Frame(self, bg=PANEL)
+        src.pack(fill="x", padx=20, pady=(0, 6))
+        for label in (*SOURCES, "Other…"):
+            tk.Radiobutton(src, text=label, value=label, variable=self._v_src, bg=PANEL,
+                           fg=FG, selectcolor=ENTRY_BG, activebackground=PANEL,
+                           activeforeground=FG, highlightthickness=0, font=(_UI, 10),
+                           command=self._src_changed).pack(side="left", padx=(0, 10))
+        self._e_url = _entry(self, self._v_url)
+        self._e_url.pack(fill="x", padx=20, pady=(0, 8), ipady=4)
+        self._e_url.config(state="disabled")
+
+        self._status = tk.Label(self, text="", bg=PANEL, fg=FG_DIM, font=FONT_SUB,
+                                anchor="w", justify="left", wraplength=460)
+        self._status.pack(fill="x", padx=20, pady=(0, 4))
+        self._result = tk.Frame(self, bg=PANEL)
+        self._result.pack(fill="x", padx=20)
+
+        foot = tk.Frame(self, bg=PANEL)
+        foot.pack(fill="x", padx=20, pady=(8, 16))
+        self._btn_go = _Button(foot, "⇩  Look up", self._go, "primary")
+        self._btn_go.pack(side="left")
+        self._btn_apply = _Button(foot, "Put in the form", self._apply)
+        self._btn_apply.pack(side="left", padx=(8, 0))
+        self._btn_apply.set_enabled(False)
+        _Button(foot, "Close", self.destroy).pack(side="left", padx=(8, 0))
+        e.bind("<Return>", lambda _e: self._go())
+        e.focus_set()
+        self._picks: dict[str, tk.BooleanVar] = {}
+
+        self.update_idletasks()
+        center_over(self, page)
+        self._page = page
+
+    def _src_changed(self) -> None:
+        self._e_url.config(state="normal" if self._v_src.get() == "Other…" else "disabled")
+
+    def _go(self) -> None:
+        if self._busy:
+            return
+        name = self._v_name.get()
+        cfg = settings_for(self._v_src.get(), self._mine, self._v_url.get())
+        if self._v_src.get() == "Personal booru" and not cfg.server.strip():
+            self._status.config(text="No personal booru set (🔗 Personal booru, top right).", fg=COLOR_FAIL)
+            return
+        self._busy = True
+        self._btn_go.set_enabled(False)
+        self._btn_apply.set_enabled(False)
+        self._status.config(text="Looking up…", fg=FG_DIM)
+        threading.Thread(target=lambda: self._q.put(lookup(name, cfg)), daemon=True).start()
+        self.after(100, self._poll)
+
+    def _poll(self) -> None:
+        try:
+            info = self._q.get_nowait()
+        except queue.Empty:
+            if self.winfo_exists():
+                self.after(100, self._poll)
+            return
+        if not self.winfo_exists():
+            return
+        self._busy = False
+        self._btn_go.set_enabled(True)
+        self._show(info)
+
+    def _show(self, info: TagInfo) -> None:
+        for w in self._result.winfo_children():
+            w.destroy()
+        self._picks = {}
+        self._info = None
+        self.after_idle(lambda: self.winfo_exists() and center_over(self, self._page))
+        if info.error:
+            self._status.config(text=info.error, fg=COLOR_FAIL)
+            return
+        if not info.found:
+            self._status.config(text=f"'{info.name}' does not exist on {self._v_src.get()}.",
+                                fg=COLOR_FAIL)
+            return
+        self._info = info
+        self._status.config(text=f"Found '{info.name}'. Tick what to copy:", fg=COLOR_OK)
+        form_wiki = self._page._t_wiki.get("1.0", "end-1c").strip()
+        rows = [("type", f"Type: {info.category}", True),
+                ("aliases", f"Synonyms: {', '.join(info.aliases) or '(none)'}", bool(info.aliases)),
+                ("implies", f"Implies: {', '.join(info.implies) or '(none)'}", bool(info.implies)),
+                ("wiki", "Wiki: " + ((info.wiki[:90].replace("\n", " ") + ("…" if len(info.wiki) > 90 else ""))
+                                      if info.wiki else "(none)"), bool(info.wiki) and not form_wiki)]
+        for key, text, on in rows:
+            v = tk.BooleanVar(value=on)
+            self._picks[key] = v
+            tk.Checkbutton(self._result, text=text, variable=v, bg=PANEL, fg=FG,
+                           selectcolor=ENTRY_BG, activebackground=PANEL, activeforeground=FG,
+                           highlightthickness=0, anchor="w", justify="left", wraplength=450,
+                           font=(_UI, 10)).pack(fill="x")
+        tk.Label(self._result, text="Synonyms and implications are added to yours; the wiki "
+                                    "replaces yours.", bg=PANEL, fg=FG_DIM, font=FONT_SUB,
+                 anchor="w").pack(fill="x", pady=(4, 0))
+        self._btn_apply.set_enabled(True)
+        center_over(self, self._page)             # the result list made the window taller
+
+    def _apply(self) -> None:
+        if self._info is None:
+            return
+        pick = {k: v.get() for k, v in self._picks.items()}
+        self._on_apply(self._info, pick)
+        self.destroy()
 
 
 # ── History dialog ────────────────────────────────────────────────────────────
@@ -881,10 +1137,7 @@ class _HistoryDialog(tk.Toplevel):
         self._refresh()
 
         self.update_idletasks()
-        top = page.winfo_toplevel()
-        x = top.winfo_rootx() + (top.winfo_width() - self.winfo_width()) // 2
-        y = top.winfo_rooty() + (top.winfo_height() - self.winfo_height()) // 2
-        self.geometry(f"+{max(0, x)}+{max(0, y)}")
+        center_over(self, page)
 
     def _flip(self, step: int) -> None:
         self._page_no += step

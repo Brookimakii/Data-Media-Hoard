@@ -27,9 +27,12 @@ class Splash:
 
         win = tk.Toplevel(root)
         self._win = win
-        win.overrideredirect(True)          # no title bar / borders
+        # A normal window (title bar, no always-on-top): it opens in front and in focus,
+        # but you can drag it aside or work in another window while the app loads.
+        win.title("Booru Manager — loading")
+        win.resizable(False, False)
+        win.protocol("WM_DELETE_WINDOW", lambda: None)     # closed by the app when ready
         win.configure(bg=ACCENT, padx=1, pady=1)   # 1px accent outline
-        win.attributes("-topmost", True)    # always in the foreground
 
         x = (win.winfo_screenwidth() - _W) // 2
         y = (win.winfo_screenheight() - _H) // 2
@@ -54,6 +57,10 @@ class Splash:
         self._fill = self._bar.create_rectangle(0, 0, 0, 6, fill=ACCENT2, width=0)
 
         win.lift()
+        try:
+            win.focus_force()
+        except tk.TclError:
+            pass
         self._paint()
 
     def _paint(self) -> None:

@@ -26,7 +26,7 @@ class BooruSettings:
     server: str = DEFAULT_SERVER
     username: str = ""
     api_key: str = ""
-    auto_push: bool = True
+    auto_push: bool = False      # off: push with “Push N pending” / ⇧ Update
 
     @property
     def configured(self) -> bool:
@@ -47,7 +47,7 @@ def load_settings(path: Path | None = None) -> BooruSettings:
                 server=str(data.get("server", s.server)).strip() or DEFAULT_SERVER,
                 username=str(data.get("username", "")).strip(),
                 api_key=str(data.get("api_key", "")).strip(),
-                auto_push=bool(data.get("auto_push", True)),
+                auto_push=bool(data.get("auto_push", False)),
             )
     except (OSError, ValueError) as e:
         log.warning("Could not read %s (%s), using defaults", path, e)

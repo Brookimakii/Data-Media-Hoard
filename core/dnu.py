@@ -39,12 +39,14 @@ class DoNotUpload:
         self._db = db
         self._flags: DupeFlags | None = None
         self._keys: set[str] = set()                 # flagged files, by file_key
+        self._names: set[str] = set()                # their file names (cheap pre-check)
         self._legacy: set[str] = set()               # old "ignored" marks in the database
         self._json = None                            # old uploaded/DNU file (no database)
         if db is not None:
             try:
                 self._flags = DupeFlags(db.connection)
                 self._keys = self._flags.flagged_keys()
+                self._names = {os.path.basename(k) for k in self._keys}
                 self._legacy = {_norm(r[0]) for r in db.connection.execute(
                     "SELECT filepath FROM artists_media WHERE upload_status = ?",
                     (STATUS_IGNORED,))}
@@ -56,7 +58,10 @@ class DoNotUpload:
 
     # ── ask ───────────────────────────────────────────────────────────────────
     def is_dnu(self, path: str | Path) -> bool:
-        if self._keys and file_key(path) in self._keys:
+        # file_key() resolves the real path (slow, once per file of a scan): only needed when
+        # a flagged file has the same name
+        if self._keys and os.path.normcase(os.path.basename(str(path))) in self._names \
+                and file_key(path) in self._keys:
             return True
         if self._legacy and _norm(path) in self._legacy:
             return True
@@ -69,6 +74,7 @@ class DoNotUpload:
         if self._flags is not None:
             self._flags.flag(str(path), reason)
             self._keys.add(file_key(path))
+            self._names.add(os.path.basename(file_key(path)))
         elif self._json is not None:
             self._json.mark_dnu(self._base, Path(path))
             self._json.save()

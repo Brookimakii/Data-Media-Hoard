@@ -436,7 +436,8 @@ class AIJobs:
             self._events.put(AIEvent("model", message="Model downloaded."))
         return self._start(run)
 
-    def score(self, paths: list[Path]) -> bool:
+    def score(self, paths: list[Path], force: bool = False) -> bool:
+        """Analyse `paths` in the background. Images analysed before are skipped unless `force`."""
         paths = list(paths)
 
         def run() -> None:
@@ -445,7 +446,7 @@ class AIJobs:
             done, errors = ai_tagger.score_many(
                 self._tagger, cache, paths,
                 progress=lambda n, t: self._events.put(AIEvent("progress", n, t)),
-                cancel=self._cancel.is_set)
+                cancel=self._cancel.is_set, force=force)
             for path, err in errors[:1]:
                 self._events.put(AIEvent("error", message=f"{Path(path).name}: {err}"))
             self._events.put(AIEvent("scored", done, len(paths), paths=tuple(paths)))

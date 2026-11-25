@@ -41,6 +41,7 @@ from core.media_scan import (
     imagehash_available,
     _hamming,
 )
+from ui.placement import center_over
 from ui.scroll import register_scroll_canvas
 from ui.theme import (
     ACCENT, ACCENT2, BORDER, ENTRY_BG, FG, FG_DIM,
@@ -419,6 +420,7 @@ class _CompareWindow:
         win.geometry("1300x760")
         win.configure(bg=PANEL)
         win.transient(self._root.winfo_toplevel())
+        center_over(win, self._root)
         self._win = win
 
         def _on_close() -> None:

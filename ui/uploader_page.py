@@ -31,7 +31,9 @@ from datetime import datetime
 from pathlib import Path
 from tkinter import ttk
 
+from core import media_group as mg
 from core import name_search
+from core import sort_paths as sp
 from core import downloader_settings as ds
 from core import uploader_settings as us
 from core.booru_settings import load_settings
@@ -44,11 +46,13 @@ from core.upload import RATING_OPTIONS, rating_label_to_code, upload_image
 from core.upload_data import (
     UploadedDNU, _description_from_sidecar, derive_source_url, expected_tag_path,
     fetch_description, find_tag_file, load_character_tags, load_copyright_tags,
-    read_tag_file, scan_upload_folder,
+    TagFileIndex, read_tag_file, scan_upload_folder,
 )
 from core.upload_progress import (
     DNU, FAILED, PENDING, SKIPPED, UPLOADED, UPLOADING, UploadQueue,
 )
+from ui.filter_bar import FilterBar
+from ui.placement import center_over
 from ui.artists_page import _Button
 from ui.downloader_page import _BarRow
 from ui.sources_panel import SourcesPanel
@@ -117,6 +121,11 @@ class UploaderPage(tk.Frame):
         self._chars = None
         self._copys = None
         self._current: Path | None = None
+        self._meta: dict[Path, tuple[int, int]] = {}      # (mtime, size) for the date / size sorts
+        self._sort_mode, self._sort_desc = self._load_sort()
+        self._groups: dict[Path, str] = {}                # image -> its group label (when grouping)
+        self._tagged: dict[Path, bool] = {}               # has a real tag file? (for the Tags filter)
+        self._tag_index: TagFileIndex | None = None       # every tag file, listed once
         self._photo = None
         self._busy = False                      # an upload is in flight
         self._sent_at = 0.0
@@ -126,6 +135,7 @@ class UploaderPage(tk.Frame):
         self._stats = {UPLOADED: 0, SKIPPED: 0, DNU: 0, FAILED: 0}
 
         self._build_top()
+        self._fbar = FilterBar(self, self._filters_changed, with_tags=True, group=self._load_group())
         self._build_folder()
         self._build_wizard()
         self._build_bottom()
@@ -140,6 +150,15 @@ class UploaderPage(tk.Frame):
         self._top = tk.Frame(self, bg=PANEL)
         self._v_scan = tk.StringVar(value=us.load().scan_dir)
         _Button(self._top, "⟳  Load queue", self._load_queue, "primary").pack(side="left")
+        tk.Label(self._top, text="Sort", bg=PANEL, fg=FG_DIM, font=FONT_MONO).pack(side="left", padx=(16, 6))
+        self._v_sort = tk.StringVar(value=dict(sp.MODES)[self._sort_mode])
+        menu = tk.OptionMenu(self._top, self._v_sort, *[label for _k, label in sp.MODES],
+                             command=lambda _v: self._on_sort())
+        menu.config(bg=ENTRY_BG, fg=FG, activebackground=ACCENT, activeforeground=FG,
+                    highlightthickness=0, relief="flat", font=FONT_MONO, width=13, anchor="w")
+        menu.pack(side="left")
+        self._btn_dir = _Button(self._top, "▼" if self._sort_desc else "▲", self._flip_sort)
+        self._btn_dir.pack(side="left", padx=(6, 0))
         self._queue_lbl = tk.Label(self._top, text="No queue loaded.", bg=PANEL, fg=FG_DIM,
                                    font=FONT_MONO)
         self._queue_lbl.pack(side="left", padx=14)
@@ -194,7 +213,16 @@ class UploaderPage(tk.Frame):
         left.grid(row=0, column=0, sticky="n", padx=(0, 20))
         self._progress_lbl = tk.Label(left, text="", bg=PANEL, fg=FG_DIM, font=FONT_MONO,
                                       anchor="w")
-        self._progress_lbl.pack(fill="x", pady=(0, 6))
+        self._progress_lbl.pack(fill="x")
+        # move around without uploading, skipping or flagging anything (⏮ ⏭ jump a group)
+        nav = tk.Frame(left, bg=PANEL)
+        nav.pack(fill="x", pady=(2, 6))
+        self._btn_gprev = _Button(nav, "⏮", lambda: self._go_group(-1))
+        self._btn_prev = _Button(nav, "◀  Previous", lambda: self._go(-1))
+        self._btn_prev.pack(side="left")
+        self._btn_next = _Button(nav, "Next  ▶", lambda: self._go(1))
+        self._btn_next.pack(side="left", padx=(6, 0))
+        self._btn_gnext = _Button(nav, "⏭", lambda: self._go_group(1))
         outer = tk.Frame(left, bg=BORDER, padx=1, pady=1, width=_PREVIEW + 2, height=_PREVIEW + 2)
         outer.pack()
         outer.pack_propagate(False)
@@ -274,7 +302,8 @@ class UploaderPage(tk.Frame):
 
     def _layout(self) -> None:
         self._folder.pack(side="top", fill="x", padx=24, pady=(16, 6))      # folder first, then Load queue
-        self._top.pack(side="top", fill="x", padx=24, pady=(0, 10))
+        self._top.pack(side="top", fill="x", padx=24, pady=(0, 6))
+        self._fbar.pack(side="top", fill="x", padx=24, pady=(0, 10))
         self._actions.pack(side="bottom", fill="x", padx=24, pady=(6, 16))
         self._prog.pack(side="bottom", fill="x", padx=24, pady=(6, 0))
         self._lastbar.pack(side="bottom", fill="x", padx=24, pady=(6, 0), before=self._prog)
@@ -332,6 +361,9 @@ class UploaderPage(tk.Frame):
 
     def toggle_logs(self) -> None:
         if self._log_win.state() == "withdrawn":
+            if not getattr(self, "_log_placed", False):       # first time: over this window
+                self._log_placed = True
+                center_over(self._log_win, self.winfo_toplevel())
             self._log_win.deiconify()
             self._log_text.see("end")
             # The click that pressed the button is still being handled by the main window,
@@ -400,11 +432,17 @@ class UploaderPage(tk.Frame):
         self._char.set_known(self._chars.tags)
         self._copy.set_known(self._copys.tags)
 
+        self._queue_lbl.config(text="Scanning the folder…", fg=FG_DIM)
+        self.update_idletasks()                        # show it before the (blocking) scan
         db = get_db()
         self._dnu = DoNotUpload(db, base, None if db else self._reg)   # same flag as the duplicate finder
         stats: dict = {}
         self._all = scan_upload_folder(scan, _Registry(self._reg, base, self._dnu), stats=stats)
-        self._files = list(self._all)
+        self._meta = {}
+        self._tagged = {}
+        self._tag_index = None
+        self._fbar.set_sites(mg.sites_in(self._all))
+        self._files = self._sorted(list(self._all))
         self._idx = 0
         self._stats = {UPLOADED: 0, SKIPPED: 0, DNU: 0, FAILED: 0}
         self._queue.load(self._all, base)
@@ -415,13 +453,86 @@ class UploaderPage(tk.Frame):
         if not self._all:
             self._queue_lbl.config(text=f"Queue empty, nothing pending.{hidden}", fg=FG_DIM)
             self._clear_wizard()
-        elif self._v_search.get().strip():
+        elif self._v_search.get().strip() or self._fbar.filters.active or self._fbar.group != mg.NONE:
             self._apply_search()
         else:
             self._queue_lbl.config(text=f"{len(self._files)} image(s) pending.{hidden}",
                                    fg=COLOR_OK)
             self._show_current()
         self._refresh()
+
+    # ══ sort ══════════════════════════════════════════════════════════════════
+    def _load_sort(self) -> tuple[str, bool]:
+        try:
+            db = get_db()
+            mode, _, desc = DupeFlags(db.connection).get_pref("uploader.sort", "name|0").partition("|")
+            return (mode if mode in dict(sp.MODES) else sp.NAME), desc == "1"
+        except Exception:                               # noqa: BLE001  (no database: default order)
+            return sp.NAME, False
+
+    def _save_sort(self) -> None:
+        try:
+            DupeFlags(get_db().connection).set_pref(
+                "uploader.sort", f"{self._sort_mode}|{int(self._sort_desc)}")
+        except Exception as e:                          # noqa: BLE001
+            log.debug("uploader: sort not saved: %s", e)
+
+    def _sorted(self, files: list[Path]) -> list[Path]:
+        if sp.needs_meta(self._sort_mode):
+            missing = [f for f in files if f not in self._meta]
+            if missing:
+                self._meta.update(sp.file_meta(missing))
+        return sp.sort_paths(files, self._sort_mode, self._sort_desc, self._meta)
+
+    def _on_sort(self) -> None:
+        by_label = {label: key for key, label in sp.MODES}
+        self._sort_mode = by_label.get(self._v_sort.get(), sp.NAME)
+        self._save_sort()
+        self._apply_search()
+
+    def _flip_sort(self) -> None:
+        self._sort_desc = not self._sort_desc
+        self._btn_dir.config(text="▼" if self._sort_desc else "▲")
+        self._save_sort()
+        self._apply_search()
+
+    # ══ filter + group ════════════════════════════════════════════════════════
+    def _load_group(self) -> str:
+        try:
+            g = DupeFlags(get_db().connection).get_pref("uploader.group", mg.NONE)
+            return g if g in dict(mg.GROUPS) else mg.NONE
+        except Exception:                               # noqa: BLE001
+            return mg.NONE
+
+    def _filters_changed(self) -> None:
+        self._tag_index, self._tagged = None, {}          # tag files may have changed: list again
+        try:
+            DupeFlags(get_db().connection).set_pref("uploader.group", self._fbar.group)
+        except Exception as e:                          # noqa: BLE001
+            log.debug("uploader: group not saved: %s", e)
+        self._apply_search()
+
+    def _is_tagged(self, img: Path) -> bool:
+        """A tag file with more than the artist name (the same test as the 'empty' warning)."""
+        got = self._tagged.get(img)
+        if got is None:
+            try:
+                if self._tag_index is None:               # one walk, not one search per image
+                    self._tag_index = TagFileIndex(self._base)
+                got = len(read_tag_file(img, self._base, self._tag_index)) > 1
+            except Exception:                           # noqa: BLE001  (unreadable file = no tags)
+                got = False
+            self._tagged[img] = got
+        return got
+
+    def _mtime(self, img: Path) -> float | None:
+        ns = self._meta.get(img, (0, 0))[0]
+        return ns / 1e9 if ns else None
+
+    def _progress_text(self) -> str:
+        text = f"Image {self._idx + 1} of {len(self._files)}"
+        label = self._groups.get(self._current) if self._current is not None else ""
+        return f"{text} · {label}" if label else text
 
     # ══ search ════════════════════════════════════════════════════════════════
     def _search_changed(self) -> None:
@@ -440,21 +551,95 @@ class UploaderPage(tk.Frame):
             return
         inc, exc = name_search.parse(self._v_search.get())
         todo = (PENDING, FAILED)
-        self._files = [f for f in self._all if self._queue.status(str(f)) in todo
-                       and name_search.matches(str(f), inc, exc)]
-        self._idx = 0
-        if inc or exc:
-            self._queue_lbl.config(text=f"{len(self._files)} of "
-                                        f"{sum(self._queue.status(str(f)) in todo for f in self._all)}"
-                                        " pending image(s) match.", fg=COLOR_OK if self._files else FG_DIM)
+        shown = self._current if self._files else None          # the image being worked on
+        pending = [f for f in self._all if self._queue.status(str(f)) in todo]
+        named = [f for f in pending if name_search.matches(str(f), inc, exc)]
+        flt, group = self._fbar.filters, self._fbar.group
+        if flt.needs_date or group in mg.NEEDS_DATE:
+            missing = [f for f in named if f not in self._meta]
+            if missing:
+                self._meta.update(sp.file_meta(missing))
+        now = time.time()
+        kept = [f for f in named
+                if mg.keep(f, flt, self._is_tagged(f) if flt.tags != mg.ANY else None,
+                           self._mtime(f), now)]
+        groups = mg.arrange(self._sorted(kept), group, self._sort_desc, self._mtime, self._base)
+        self._files = [f for _label, fs in groups for f in fs]
+        self._groups = {f: label for label, fs in groups for f in fs} if group != mg.NONE else {}
+        narrowed = bool(inc or exc or flt.active)
+        if narrowed:
+            self._queue_lbl.config(text=f"{len(self._files)} of {len(pending)}"
+                                        " pending image(s) match.",
+                                   fg=COLOR_OK if self._files else FG_DIM)
         else:
             self._queue_lbl.config(text=f"{len(self._files)} image(s) pending.", fg=COLOR_OK)
-        if self._files:
+        if shown is not None and shown in self._files:
+            # still in the list: stay on it (what you typed for it is kept), only the counter moves
+            self._idx = self._files.index(shown)
+            self._progress_lbl.config(text=self._progress_text())
+            self._update_nav()
+            self._refresh()
+        elif self._files:
+            self._idx = 0
             self._show_current()
         else:
+            self._idx = 0
             self._clear_wizard()
             self._queue.set_current(None)
             self._refresh()
+
+    # ══ move without acting ═══════════════════════════════════════════════════
+    def _update_nav(self) -> None:
+        """Previous / Next work whenever there is something to move to, even while an upload runs."""
+        have = bool(self._files) and self._current is not None
+        self._btn_prev.set_enabled(have and self._idx > 0)
+        self._btn_next.set_enabled(have and self._idx < len(self._files) - 1)
+        grouped = bool(self._groups)
+        for b in (self._btn_gnext, self._btn_gprev):
+            b.pack_forget()
+        if grouped:
+            self._btn_gprev.pack(side="left", padx=(0, 6), before=self._btn_prev)
+            self._btn_gnext.pack(side="left", padx=(6, 0), after=self._btn_next)
+            label = self._groups.get(self._current, "")
+            start = self._idx
+            while start > 0 and self._groups.get(self._files[start - 1]) == label:
+                start -= 1
+            end = self._idx
+            while end < len(self._files) - 1 and self._groups.get(self._files[end + 1]) == label:
+                end += 1
+            self._btn_gprev.set_enabled(have and start > 0)
+            self._btn_gnext.set_enabled(have and end < len(self._files) - 1)
+
+    def _go(self, step: int) -> None:
+        """Show the previous / next image. Nothing is uploaded, skipped or flagged."""
+        if not self._files or self._current is None:
+            return
+        i = max(0, min(len(self._files) - 1, self._idx + step))
+        if i != self._idx:
+            self._idx = i
+            self._show_current()
+
+    def _go_group(self, step: int) -> None:
+        """Jump to the first image of the next (or previous) group."""
+        if not self._groups or self._current is None:
+            return
+        label = self._groups.get(self._current)
+        i = self._idx
+        if step > 0:
+            while i < len(self._files) and self._groups.get(self._files[i]) == label:
+                i += 1
+            if i >= len(self._files):
+                return
+        else:
+            while i >= 0 and self._groups.get(self._files[i]) == label:
+                i -= 1
+            if i < 0:
+                return
+            prev = self._groups.get(self._files[i])
+            while i > 0 and self._groups.get(self._files[i - 1]) == prev:
+                i -= 1
+        self._idx = i
+        self._show_current()
 
     # ══ wizard ════════════════════════════════════════════════════════════════
     def _buttons(self, on: bool) -> None:
@@ -475,6 +660,7 @@ class UploaderPage(tk.Frame):
         self._rating.set("Safe")
         self._status.config(text="", fg=FG_DIM)
         self._buttons(False)
+        self._update_nav()
 
     def _set_desc(self, text: str) -> None:
         self._desc.config(state="normal")
@@ -491,7 +677,7 @@ class UploaderPage(tk.Frame):
         img = self._files[self._idx]
         self._current = img
         self._queue.set_current(img)
-        self._progress_lbl.config(text=f"Image {self._idx + 1} of {len(self._files)}")
+        self._progress_lbl.config(text=self._progress_text())
         self._filename.config(text=_clip(str(img), 160))
         self._status.config(text="", fg=FG_DIM)
         self._load_preview(img)
@@ -527,7 +713,8 @@ class UploaderPage(tk.Frame):
         self._char.clear()
         self._copy.clear()
         self._rating.set("Safe")
-        self._buttons(True)
+        self._buttons(not self._busy)                    # moving around is allowed mid-upload
+        self._update_nav()
         self._refresh()
 
     def _fetch_desc(self, url: str, path: Path) -> None:
@@ -627,6 +814,7 @@ class UploaderPage(tk.Frame):
                 cat.save()
 
         self._busy = True
+        self._sending = img
         self._sent_at = time.monotonic()
         self._buttons(False)
         self._queue.mark(img, UPLOADING)
@@ -653,17 +841,32 @@ class UploaderPage(tk.Frame):
             self._reg.save()
             self._queue.mark(img, UPLOADED, f"post #{res.post_id}" if res.post_id else res.message)
             self._stats[UPLOADED] += 1
-            self._status.config(text=res.message, fg=COLOR_OK)
             self._say(f"Uploaded {img.name}: {res.message}")
             if img == self._current:
+                self._status.config(text=res.message, fg=COLOR_OK)
                 self.after(600, self._advance_if_current(img))
+            else:                                        # you moved on meanwhile: just drop it
+                self._drop(img)
         else:
             self._queue.mark(img, FAILED, res.message)
             self._stats[FAILED] += 1
-            self._status.config(text=f"Failed: {res.message}", fg=COLOR_FAIL)
             self._say(f"FAILED {img.name}: {res.message}")
-            self._buttons(True)
+            if img == self._current:
+                self._status.config(text=f"Failed: {res.message}", fg=COLOR_FAIL)
+        # over: act again, except on an image that just went up (it advances by itself)
+        self._buttons(self._current is not None and not (res.success and img == self._current))
+        self._update_nav()
         self._refresh()
+
+    def _drop(self, img: Path) -> None:
+        """Take an already uploaded image out of the list without moving the current one."""
+        if img not in self._files:
+            return
+        i = self._files.index(img)
+        self._files.remove(img)
+        if i < self._idx:
+            self._idx -= 1
+        self._progress_lbl.config(text=self._progress_text())
 
     def _advance_if_current(self, img: Path):
         def go() -> None:
@@ -705,7 +908,7 @@ class UploaderPage(tk.Frame):
         else:
             self._row_queue.idle("Queue")
         if self._busy:
-            self._row_send.show("Current upload", Bar(self._current.name if self._current else "-",
+            self._row_send.show("Current upload", Bar(self._sending.name if getattr(self, "_sending", None) else "-",
                                                       0, 0, known=False), "", True)
             self._row_send.value.config(text=f"sending… {int(time.monotonic() - self._sent_at)} s")
         else:

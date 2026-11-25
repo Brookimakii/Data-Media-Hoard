@@ -122,9 +122,13 @@ class BooruClient:
                  timeout: float = 15, sleep=time.sleep) -> None:
         self._base = settings.server.strip().rstrip("/")
         self._auth = (settings.username, settings.api_key)
+        # no login set = anonymous reads: send NO Authorization header (an empty one is refused)
+        self._http_auth = self._auth if (settings.username and settings.api_key) else None
         self._session = session or requests.Session()
         self._timeout = timeout
         self._sleep = sleep
+        self._queue: list[str] = []         # relation lines not sent yet (see post_bulk)
+        self._no_direct: set[str] = set()   # relation routes this server answered 404 to
         self.requested: list[str] = []      # relations sent as bulk update requests (need approval)
 
     # ── Low level ─────────────────────────────────────────────────────────────
@@ -134,7 +138,7 @@ class BooruClient:
         for attempt in (1, 2):
             try:
                 resp = self._session.request(
-                    method, url, auth=self._auth, timeout=self._timeout,
+                    method, url, auth=self._http_auth, timeout=self._timeout,
                     headers={"User-Agent": _USER_AGENT}, **kw)
             except requests.ConnectionError as e:
                 raise BooruError(f"Cannot reach {self._base} ({type(e).__name__}).") from e
@@ -157,9 +161,13 @@ class BooruClient:
     def _check(self, resp: requests.Response, ok: tuple[int, ...]) -> requests.Response:
         if resp.status_code in ok:
             return resp
+        if resp.status_code in (401, 403) and self._http_auth is None:
+            raise BooruError(f"{self._base} refuses anonymous reads ({_error_text(resp)}). "
+                             "Use a booru that allows them, or one you are logged in to.",
+                             resp.status_code)
         if resp.status_code in (401, 403):
             raise BooruError(f"Login refused ({_error_text(resp)}). Check username and API key "
-                             "in the ⚙ settings.", resp.status_code)
+                             "in 🔗 Personal booru (main menu).", resp.status_code)
         raise BooruError(_error_text(resp), resp.status_code)
 
     # ── Account ───────────────────────────────────────────────────────────────
@@ -274,25 +282,44 @@ class BooruClient:
 
     def _create_relation(self, kind: str, path: str, key: str, a: str, b: str) -> None:
         """Create an alias / implication a -> b. Danbooru-style servers have no direct route
-        for it (404): there it goes through a bulk update request that a moderator approves."""
-        try:
-            self._check(self._request("POST", path, json={
-                key: {"antecedent_name": a, "consequent_name": b}}), (200, 201))
+        for it (404): there the relation is only QUEUED as a line `create alias a -> b`, and
+        `post_bulk()` sends all queued lines as ONE bulk update request (a moderator approves)."""
+        if path not in self._no_direct:
+            try:
+                self._check(self._request("POST", path, json={
+                    key: {"antecedent_name": a, "consequent_name": b}}), (200, 201))
+                return
+            except BooruError as e:
+                if e.status != 404:
+                    raise
+                self._no_direct.add(path)                # do not ask this route again
+        self._queue.append(f"create {kind} {a} -> {b}")
+
+    @property
+    def queued(self) -> list[str]:
+        """Relation lines waiting to be sent in a bulk update request."""
+        return list(self._queue)
+
+    def take_queued(self) -> list[str]:
+        """Hand over (and clear) the queued lines; the caller sends them with `post_bulk`."""
+        lines, self._queue = self._queue, []
+        return lines
+
+    def post_bulk(self, lines: list[str], reason: str = "Sent from Booru Manager") -> None:
+        """ONE bulk update request holding every line (one per line of the script)."""
+        if not lines:
             return
-        except BooruError as e:
-            if e.status != 404:
-                raise
-        script = f"create {kind} {a} -> {b}"
+        title = lines[0] if len(lines) == 1 else f"Booru Manager: {len(lines)} changes"
         resp = self._request("POST", "/bulk_update_requests.json", json={
-            "bulk_update_request": {"script": script, "title": script,
-                                    "reason": "Sent from Booru Manager"}})
+            "bulk_update_request": {"script": "\n".join(lines), "title": title,
+                                    "reason": reason}})
         if resp.status_code == 404:
             raise BooruError(
-                f"This server cannot create the {kind} {a} -> {b}: POST {path} and "
-                "POST /bulk_update_requests.json both answer 404. Create it on the server "
-                f"by hand ({script}).", 404)
+                "This server cannot create synonyms / implications: POST /tag_aliases.json, "
+                "/tag_implications.json and POST /bulk_update_requests.json all answer 404. "
+                "Create them on the server by hand:\n" + "\n".join(lines), 404)
         self._check(resp, (200, 201))
-        self.requested.append(script)
+        self.requested.extend(lines)
 
     def delete_alias(self, alias_id: int) -> None:
         resp = self._request("DELETE", f"/tag_aliases/{alias_id}.json")

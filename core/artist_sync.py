@@ -152,7 +152,7 @@ class ArtistSync:
 
         settings = self._load_settings()
         if not settings.configured:
-            msg = "Server login not set. Open ⚙ settings."
+            msg = "Server login not set. Open 🔗 Personal booru (main menu)."
             self._store.mark_failed(artist_id, msg)
             return SyncResult(artist_id, False, msg)
 

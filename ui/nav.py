@@ -21,6 +21,8 @@ import logging
 import tkinter as tk
 from typing import Callable, Iterator
 
+from ui.placement import center_over
+from ui.booru_settings_ui import build_booru_settings
 from ui.features import FEATURES, find_macro, find_sub
 from ui import back_stack
 from ui.mouse_nav import install_mouse_nav
@@ -162,6 +164,16 @@ class Shell:
         self._gear = tk.Label(bar, text="⚙", bg=BG, fg=FG, cursor="hand2",
                               font=(_UI, 18), padx=14, pady=8)
         self._gear.bind("<Button-1>", lambda _e: self.open_settings())
+
+        # 🔗 Personal booru: always there, whatever page is on screen. The ONE place that
+        # says which booru you upload to (tags, artists, uploader all read it).
+        self._booru_btn = tk.Label(bar, text="🔗  Personal booru", bg=BG, fg=FG, cursor="hand2",
+                                   font=(_UI, 11), padx=12, pady=8)
+        self._booru_btn.bind("<Button-1>", lambda _e: self.open_settings(
+            build_booru_settings, "personal-booru", "🔗  Personal booru", (560, 600)))
+        self._booru_btn.bind("<Enter>", lambda _e: self._booru_btn.config(fg=ACCENT))
+        self._booru_btn.bind("<Leave>", lambda _e: self._booru_btn.config(fg=FG))
+        # only on the main menu, right after the app opens (_update_settings_button shows it)
         self._gear.bind("<Enter>", lambda _e: self._gear.config(fg=ACCENT))
         self._gear.bind("<Leave>", lambda _e: self._gear.config(fg=FG))
         self._settings_win: tk.Toplevel | None = None
@@ -187,6 +199,9 @@ class Shell:
     def _update_settings_button(self) -> None:
         # Far right: ⚙, then the module's own tools, then the brand label.
         self._gear.pack_forget()
+        self._booru_btn.pack_forget()
+        if self.route == HOME:
+            self._booru_btn.pack(side="right")
         for b in self._tool_btns:
             b.destroy()
         self._tool_btns = []
@@ -234,12 +249,12 @@ class Shell:
             if not self._close_settings():           # another dialog: replace it, if allowed
                 return
 
-        sub = find_sub(self.route[1], self.route[2])
-        heading = title or f"{sub.icon}  {sub.title} settings"
+        sub = find_sub(self.route[1], self.route[2]) if self.route[0] == "sub" else None
+        heading = title or (f"{sub.icon}  {sub.title} settings" if sub else "Settings")
         win = tk.Toplevel(self.root)
         self._settings_win = win
         self._settings_key = key
-        win.title(f"{sub.title} — {title.split('  ', 1)[-1] if title else 'Settings'}")
+        win.title(f"{sub.title + ' — ' if sub else ''}{title.split('  ', 1)[-1] if title else 'Settings'}")
         win.configure(bg=PANEL)
         win.transient(self.root)
         win.minsize(420, 200)
@@ -280,10 +295,7 @@ class Shell:
         win.bind("<Escape>", lambda e: self._close_settings() if e.widget is win else None)
 
         # Centre over the main window, then take focus
-        win.update_idletasks()
-        x = self.root.winfo_rootx() + (self.root.winfo_width() - win.winfo_width()) // 2
-        y = self.root.winfo_rooty() + (self.root.winfo_height() - win.winfo_height()) // 2
-        win.geometry(f"+{max(0, x)}+{max(0, y)}")
+        center_over(win, self.root)
         win.focus_force()
 
     def _crumb_trail(self) -> list[tuple[str, tuple]]:

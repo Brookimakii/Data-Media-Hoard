@@ -51,6 +51,8 @@ def main() -> None:
     # while the heavy imports and tab construction run.
     root = tk.Tk()
     root.withdraw()
+    from ui.theme import install_dropdown_theme
+    install_dropdown_theme(root)
 
     from ui.splash import Splash
     splash = Splash(root, total_steps=_STARTUP_STEPS)

@@ -29,7 +29,6 @@ from dataclasses import dataclass
 from typing import Callable
 
 from ui.artists_page import build_artists
-from ui.booru_settings_ui import build_booru_settings
 from ui.downloader_page import build_downloader_page
 from ui.downloader_settings_ui import build_artist_settings, build_downloader_settings
 from ui.dupes_page import build_duplicates
@@ -85,13 +84,13 @@ FEATURES: tuple[MacroFeature, ...] = (
                        settings=build_downloader_settings,
                        tools=(HeaderTool("artist_settings", "🎨", "Artist settings",
                                          build_artist_settings, size=(1100, 760)),)),
+            SubFeature("duplicates", "Duplicates", "🔍",
+                       "Find and resolve duplicate and near-duplicate files.",
+                       builder=build_duplicates),
             SubFeature("tag_media", "Tag Media", "🏷",
                        "Batch-tag downloaded media, with AI suggestions.",
                        builder=build_tagger,
                        settings=build_tagger_settings),
-            SubFeature("duplicates", "Duplicates", "🔍",
-                       "Find and resolve duplicate and near-duplicate files.",
-                       builder=build_duplicates),
             SubFeature("uploader", "Uploader", "⬆",
                        "Upload your tagged media to a booru.",
                        builder=build_uploader_page,
@@ -113,12 +112,10 @@ FEATURES: tuple[MacroFeature, ...] = (
         (
             SubFeature("artists", "Artists", "🎨",
                        "Manage artist entries: names, groups, URLs and notes.",
-                       builder=build_artists,
-                       settings=build_booru_settings),
+                       builder=build_artists),
             SubFeature("tags", "Tags", "🏷",
                        "Add, edit, delete and roll back tags, with synonyms and implications.",
-                       builder=build_tags,
-                       settings=build_booru_settings),
+                       builder=build_tags),
             SubFeature("pools", "Pools", "📚",
                        "Build ordered pools of posts, such as comics and series."),
             SubFeature("sets", "Sets", "🗂",

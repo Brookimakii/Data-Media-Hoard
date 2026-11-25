@@ -24,6 +24,7 @@ previous / next image (inside the selection when several are selected).
 
 from __future__ import annotations
 
+import logging
 import queue
 import sqlite3
 import threading
@@ -35,6 +36,7 @@ from tkinter import filedialog
 
 from PIL import Image, ImageTk
 
+from core import sort_paths as sp
 from core import ai_tagger, name_search, tagger_data as td, tagger_settings, tagging
 from core.catalogue import load_config
 from core.dupes_meta import View, fit_scale
@@ -57,6 +59,8 @@ _PANEL_W = 340
 _AMBER = "#d9a441"
 _POLL_MS = 120
 _PHOTO_CACHE = 500
+log = logging.getLogger(__name__)
+_AUTO_LABEL = "Many…"          # "Analyse many images": runs the AI over a selection / the folder
 _MAX_AGG = 300                   # images analysed for the suggestion list at most
 _FILTERS = (("all", "All"), ("untagged", "Untagged"), ("tagged", "Tagged"),
             ("attention", "Needs attention"))
@@ -153,6 +157,8 @@ class TaggerPage(tk.Frame):
         self._ticks = 0
         self._download_msg = ""
         self._auto: dict | None = None          # running "Auto-tag" job (see _auto_tag)
+        self._meta: dict[Path, tuple[int, int]] = {}      # (mtime, size) for the date / size sorts
+        self._sort_mode, self._sort_desc = self._load_sort()
         self._model_sig: tuple | None = None
         self._use_model(tagger_settings.load())
 
@@ -197,13 +203,25 @@ class TaggerPage(tk.Frame):
             b.pack(side="left", padx=(0, 6))
             b.bind("<Button-1>", lambda _e, k=key: self._set_filter(k))
             self._filter_btns[key] = b
-        tk.Label(bar, text="Search  tags or file name · name:word = name only", bg=PANEL, fg=FG_DIM, font=FONT_SUB
-                 ).pack(side="left", padx=(10, 6))
+        # right-hand items first: the search box takes what is left and shrinks in a narrow window
+        _Button(bar, "↻", self._recheck).pack(side="right", padx=(8, 0))
+        self._btn_dir = _Button(bar, "▼" if self._sort_desc else "▲", self._flip_sort)
+        self._btn_dir.pack(side="right", padx=(6, 0))
+        labels = [label for _k, label in sp.MODES_WITH_TAGS]
+        self._v_sort = tk.StringVar(value=dict(sp.MODES_WITH_TAGS)[self._sort_mode])
+        menu = tk.OptionMenu(bar, self._v_sort, *labels, command=lambda _v: self._on_sort())
+        menu.config(bg=ENTRY_BG, fg=FG, activebackground=ACCENT, activeforeground=FG,
+                    highlightthickness=0, relief="flat", font=FONT_BTN, width=13, anchor="w")
+        menu.pack(side="right")
+        tk.Label(bar, text="Sort", bg=PANEL, fg=FG_DIM, font=FONT_SUB).pack(side="right", padx=(8, 6))
+        tk.Label(bar, text="Search", bg=PANEL, fg=FG_DIM, font=FONT_SUB).pack(side="left", padx=(10, 6))
         self._v_query = tk.StringVar()
         q = _entry(bar, self._v_query)
         q.pack(side="left", fill="x", expand=True, ipady=4)
+        q.bind("<FocusIn>", lambda _e: self._say(
+            "Search: words match tags or file names · name:word = file name only · "
+            "-word excludes · * and ? are wildcards"), add="+")
         self._v_query.trace_add("write", lambda *_a: self._query_changed())
-        _Button(bar, "↻", self._recheck).pack(side="left", padx=(8, 0))
         self._style_filters()
 
         body = tk.Frame(self, bg=PANEL)
@@ -291,10 +309,11 @@ class TaggerPage(tk.Frame):
         ctl.pack(fill="x")
         self._btn_ai = _Button(ctl, "✨  Analyse", self._analyse)
         self._btn_ai.pack(side="left")
-        self._btn_auto = _Button(ctl, "⚡  Auto-tag…", self._auto_tag)
-        self._btn_auto.pack(side="left", padx=(6, 0))
         self._btn_all = _Button(ctl, "Accept all", self._accept_all)
         self._btn_all.pack(side="right")
+        # short label: with the long one the three buttons were cut off in a narrow panel
+        self._btn_auto = _Button(ctl, _AUTO_LABEL, self._auto_tag)
+        self._btn_auto.pack(side="left", padx=(6, 0))
         thr = tk.Frame(side, bg=PANEL)
         thr.pack(fill="x", pady=(2, 0))
         tk.Label(thr, text="Confidence ≥", bg=PANEL, fg=FG_DIM, font=FONT_SUB).pack(side="left")
@@ -414,6 +433,8 @@ class TaggerPage(tk.Frame):
             try:
                 stats: dict = {}
                 paths = td.scan_folder(folder, td.dnu_filter(self._db, self._base), stats)
+                if sp.needs_meta(self._sort_mode):
+                    stats["meta"] = sp.file_meta(paths)
                 out.put((paths, td.load_tags(self._db, self._base, paths), None, stats))
             except Exception as e:
                 out.put(([], {}, str(e), {}))
@@ -426,6 +447,7 @@ class TaggerPage(tk.Frame):
             self._say(f"Could not read the folder: {error}", error=True)
             return
         self._paths, self._tags = paths, tags
+        self._meta = dict((stats or {}).get("meta", {}))
         self._undo.clear()
         self._sel.clear()
         self._scores.clear()
@@ -458,6 +480,46 @@ class TaggerPage(tk.Frame):
         self._apply_filter()
         self._schedule_panel()
 
+    # ── Sorting ───────────────────────────────────────────────────────────────
+
+    def _load_sort(self) -> tuple[str, bool]:
+        try:
+            from core.dupe_flags import DupeFlags
+            mode, _, desc = DupeFlags(self._db.connection).get_pref("tagger.sort", "name|0").partition("|")
+            return (mode if mode in dict(sp.MODES_WITH_TAGS) else sp.NAME), desc == "1"
+        except Exception:                               # noqa: BLE001  (no database: default order)
+            return sp.NAME, False
+
+    def _save_sort(self) -> None:
+        try:
+            from core.dupe_flags import DupeFlags
+            DupeFlags(self._db.connection).set_pref(
+                "tagger.sort", f"{self._sort_mode}|{int(self._sort_desc)}")
+        except Exception as e:                          # noqa: BLE001
+            log.debug("tagger: sort not saved: %s", e)
+
+    def _on_sort(self) -> None:
+        by_label = {label: key for key, label in sp.MODES_WITH_TAGS}
+        self._sort_mode = by_label.get(self._v_sort.get(), sp.NAME)
+        self._save_sort()
+        self._apply_filter(reset=True)
+
+    def _flip_sort(self) -> None:
+        self._sort_desc = not self._sort_desc
+        self._btn_dir.config(text="▼" if self._sort_desc else "▲")
+        self._save_sort()
+        self._apply_filter(reset=True)
+
+    def _sorted(self, paths: list[Path]) -> list[Path]:
+        """The grid order. Only recomputed when the filter or the sort changes, so images do not
+        jump around while you tag them."""
+        if sp.needs_meta(self._sort_mode):
+            missing = [p for p in paths if p not in self._meta]
+            if missing:
+                self._meta.update(sp.file_meta(missing))
+        return sp.sort_paths(paths, self._sort_mode, self._sort_desc, self._meta,
+                             lambda p: len(self._tags.get(p, [])))
+
     def _apply_filter(self, reset: bool = False) -> None:
         mode = self._v_filter.get()
         tag_text, name_text = name_search.split_tagger_query(self._v_query.get())
@@ -484,6 +546,7 @@ class TaggerPage(tk.Frame):
             if (n_inc or n_exc) and not name_search.matches(str(p), n_inc, n_exc):
                 continue
             keep.append(p)
+        keep = self._sorted(keep)
         selected = {self._view[i] for i in self._sel.items if i < len(self._view)}
         self._view = keep
         self._index = {p: i for i, p in enumerate(keep)}
@@ -846,7 +909,7 @@ class TaggerPage(tk.Frame):
             group += self._write(list(prop.paths), add=[tag])
         self._finish_edit(group, f"accepted {len(self._proposals)} suggestions")
 
-    # ── Auto-tag: AI on many images, each tagged by itself ─────────────────────
+    # ── Analyse many: run the AI over many images; nothing is tagged ───────────
 
     def _auto_tag(self) -> None:
         if self._auto is not None:                       # the button reads "Stop" while it runs
@@ -862,99 +925,68 @@ class TaggerPage(tk.Frame):
                       error=True)
             return
         if not self._view:
-            self._say("No images to tag.")
+            self._say("No images to analyse.")
             return
         sel, shown = self._selected_paths(), list(self._view)
 
         def untagged(ps: list[Path]) -> int:
             return sum(1 for p in ps if not self._tags.get(p))
 
+        def analysed(ps: list[Path]) -> int:
+            return sum(1 for p in ps if self._ai_cache.has(p))
+
         open_autotag(self, len(sel), len(shown),
-                     {"selected": untagged(sel), "shown": untagged(shown)},
-                     self._v_thr.get() / 100.0, self._v_known.get(), self._spec.title,
-                     self._auto_start)
+                     {"selected": untagged(sel), "shown": untagged(shown)}, self._spec.title,
+                     self._auto_start,
+                     {"selected": analysed(sel), "shown": analysed(shown)})
 
     def _auto_start(self, plan: AutoTagPlan) -> None:
         paths = self._selected_paths() if plan.scope == "selected" else list(self._view)
         if plan.only_untagged:
             paths = [p for p in paths if not self._tags.get(p)]
         if not paths:
-            self._say("Nothing to tag: no image matches those choices.")
+            self._say("Nothing to analyse: no image matches those choices.")
             return
-        self._auto = {"plan": plan, "paths": paths, "cancel": False, "applying": False,
-                      "idle": 0, "error": ""}
-        if not self._ai.score(paths):
+        self._auto = {"paths": paths, "cancel": False, "idle": 0, "error": "",
+                      "skip": plan.skip_done}
+        if not self._ai.score(paths, force=not plan.skip_done):
             self._auto = None
             self._say("The AI is busy, try again in a moment.")
             return
         self._btn_auto.config(text="■  Stop")
-        self._ai_status.config(text=f"Auto-tag: loading the model… ({len(paths)} images)", fg=FG_DIM)
+        self._ai_status.config(text=f"Loading the model… ({len(paths)} images)", fg=FG_DIM)
 
     def _auto_reset(self, message: str = "", error: bool = False) -> None:
         self._auto = None
-        self._btn_auto.config(text="⚡  Auto-tag…")
+        self._btn_auto.config(text=_AUTO_LABEL)
         if message:
             self._say(message, error=error)
             self._ai_status.config(text="", fg=FG_DIM)
 
-    def _auto_scored(self) -> None:
-        """Analysis finished: work out each image's own tags, then write them in small chunks
-        (the window stays alive) as ONE undo step."""
+    def _auto_scored(self, done: int) -> None:
+        """Analysis finished. Scores are kept in the database; the suggestions appear in the
+        panel for whatever is selected. No tag is written here."""
         a = self._auto
         if a is None:
             return
+        total = len(a["paths"])
+        left = f" {total - done} already analysed, skipped." if a["skip"] and total > done else ""
         if a["cancel"]:
-            self._auto_reset("Auto-tag stopped. Analysed images are remembered; nothing was tagged.")
-            return
-        plan: AutoTagPlan = a["plan"]
-        todo: list[tuple[Path, list[str]]] = []
-        for p in a["paths"]:
-            sc = self._scores.get(p) or self._ai_cache.get(p)
-            if not sc:
-                continue
-            sug = ai_tagger.suggest(sc, self._store, self._tags.get(p, []), plan.threshold,
-                                    plan.only_known)
-            if sug:
-                todo.append((p, [x.tag for x in sug]))
-        a.update(applying=True, todo=todo, at=0, edits=[], total=len(a["paths"]))
-        self._auto_write()
-
-    def _auto_write(self) -> None:
-        a = self._auto
-        if a is None:
-            return
-        todo, at = a["todo"], a["at"]
-        stop = a["cancel"]
-        for p, tags in todo[at:at + 20]:
-            a["edits"] += self._write([p], add=tags)
-        a["at"] = at + 20
-        if a["at"] < len(todo) and not stop:
-            self._ai_status.config(text=f"Auto-tag: writing {a['at']}/{len(todo)}…", fg=FG_DIM)
-            self.after(10, self._auto_write)
-            return
-        edits = a["edits"]
-        added = sum(max(0, len(e.after) - len(e.before)) for e in edits)
-        total = a["total"]
-        self._auto_reset()
-        self._ai_status.config(text="", fg=FG_DIM)
-        if not edits:
-            self._say(f"Auto-tag: nothing to add to {total} image(s) at this confidence.")
-            return
-        self._finish_edit(edits, f"auto-tagged, {added} tags")
-        if stop:
-            self._say(f"Stopped early: {len({e.path for e in edits})} image(s) tagged ({added} tags). "
-                      "Undo reverts them.")
+            self._auto_reset(f"Stopped. {done} image(s) analysed; the results are kept.")
+        else:
+            self._auto_reset(f"Analysed {done} of {total} image(s).{left} Select images to see "
+                             "their suggestions; nothing has been tagged.")
 
     def _auto_tick(self, events_seen: bool) -> None:
         """Called every poll: notice a job that ended without a result (model failed to load)."""
         a = self._auto
-        if a is None or a["applying"] or self._ai.busy or events_seen:
+        if a is None or self._ai.busy or events_seen:
             if a is not None:
                 a["idle"] = 0
             return
         a["idle"] += 1
         if a["idle"] >= 3:                              # busy is off and nothing else is coming
-            self._auto_reset(a["error"] or "Auto-tag could not run.", error=True)
+            self._auto_reset(a["error"] or "The analysis could not run.", error=True)
 
     # ══ Editing ═══════════════════════════════════════════════════════════════
 
@@ -1057,11 +1089,10 @@ class TaggerPage(tk.Frame):
                 self._say("AI model ready. Select images and press Analyse.")
                 self._schedule_panel()
             elif ev.kind == "progress":
-                what = "Auto-tag: analysing" if self._auto is not None else "Analysing"
-                self._ai_status.config(text=f"{what} {ev.done}/{ev.total}…", fg=FG_DIM)
+                self._ai_status.config(text=f"Analysing {ev.done}/{ev.total}…", fg=FG_DIM)
             elif ev.kind == "scored":
-                if self._auto is not None and not self._auto["applying"]:
-                    self._auto_scored()
+                if self._auto is not None:
+                    self._auto_scored(ev.done)
                 else:
                     self._say(f"Analysed {ev.done} image(s).")
                 self._schedule_panel()
