@@ -1,7 +1,7 @@
 gdl_config: ./config.json
-download_dir: ./download
-archives_dir: ./archives
-log_dir: ./logs
+download_dir: F:/Data Media Hoard/download
+archives_dir: F:/Data Media Hoard/archives
+log_dir: F:/Data Media Hoard/logs
 database: ./hoard.db
 downloadable_sites:
 - artstation

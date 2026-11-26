@@ -34,11 +34,13 @@ from typing import Any, Callable
 import yaml
 
 from app.features.artists.artists_page import _Button
+from app.core.widgets.scroll import register_scroll_canvas
 from app.core.shell.theme import (
-    ACCENT, ACCENT2, BORDER, COLOR_FAIL, COLOR_OK, COLOR_RUNNING, ENTRY_BG, FG, FG_DIM,
-    FONT_BTN, FONT_MONO, PANEL, ROW_ALT, SEL_BG,
+    ACCENT, ACCENT2, BORDER, COLOR_FAIL, COLOR_OK, COLOR_RUNNING, ENTRY_BG, FG, FG_DIM, FONT_BTN,
+    FONT_MONO, PANEL, ROW_ALT, SEL_BG
 )
 from app.utils.yaml_io import YAMLError, read_yaml
+
 
 _UI = FONT_BTN[0]
 KNOWN_CATS = ["aggregators", "socials", "paid", "contacts", "streaming"]
@@ -300,8 +302,20 @@ class ArtistEditorPanel(tk.Frame):
         self._detail.pack(side="left", fill="both", expand=True, padx=(16, 0))
         self._empty = tk.Label(self._detail, text="Select an artist, or add one.", bg=PANEL,
                                fg=FG_DIM, font=(_UI, 11))
-        form = self._form = tk.Frame(self._detail, bg=PANEL)
+        # the form scrolls: with many links the bottom used to be cut off
+        self._form_outer = tk.Frame(self._detail, bg=PANEL)
+        canvas = tk.Canvas(self._form_outer, bg=PANEL, highlightthickness=0, bd=0)
+        sb = ttk.Scrollbar(self._form_outer, orient="vertical", command=canvas.yview)
+        canvas.configure(yscrollcommand=lambda lo, hi: self._form_sb(sb, lo, hi))
+        sb.pack(side="right", fill="y")
+        canvas.pack(side="left", fill="both", expand=True)
+        form = self._form = tk.Frame(canvas, bg=PANEL)
+        win = canvas.create_window(0, 0, window=form, anchor="nw")
         form.columnconfigure(1, weight=1)
+        form.bind("<Configure>", lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.bind("<Configure>", lambda e: canvas.itemconfigure(win, width=e.width))
+        register_scroll_canvas(canvas)                     # the mouse wheel scrolls it
+        self._form_canvas = canvas
 
         self._v_name, self._v_tags = tk.StringVar(), tk.StringVar()
         self._v_on = tk.BooleanVar(value=True)
@@ -358,6 +372,15 @@ class ArtistEditorPanel(tk.Frame):
 
         for v in (self._v_name, self._v_tags):
             v.trace_add("write", lambda *_: self._changed())
+
+    @staticmethod
+    def _form_sb(sb: ttk.Scrollbar, lo: str, hi: str) -> None:
+        """Scrollbar only when the form is taller than the window."""
+        sb.set(lo, hi)
+        if float(lo) <= 0.0 and float(hi) >= 1.0:
+            sb.pack_forget()
+        elif not sb.winfo_manager():
+            sb.pack(side="right", fill="y")
 
     @staticmethod
     def _entry(parent: tk.Misc, var: tk.StringVar, width: int = 20) -> tk.Entry:
@@ -599,12 +622,13 @@ class ArtistEditorPanel(tk.Frame):
 
     # ══ detail form ═══════════════════════════════════════════════════════════
     def _show_detail(self) -> None:
-        self._form.pack_forget()
+        self._form_outer.pack_forget()
         self._empty.pack_forget()
         if self._sel is None:
             self._empty.pack(expand=True)
             return
-        self._form.pack(fill="both", expand=True)
+        self._form_outer.pack(fill="both", expand=True)
+        self._form_canvas.yview_moveto(0)
         a = self._artists[self._sel]
         self._loading = True
         try:
