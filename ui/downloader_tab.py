@@ -20,26 +20,26 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 from pathlib import Path
 
-from core.catalogue import (
+from app.core.data.catalogue import (
     CatalogueError, ConfigError,
     load_artists, load_config, get_downloadable_sites,
 )
-from core.jobs import build_jobs, build_run_summary
-from core.download import DownloadController
-from core.file_db import get_db
-from utils.logger import SessionLogger
+from app.core.data.jobs import build_jobs, build_run_summary
+from app.features.downloader.download import DownloadController
+from app.core.data.file_db import get_db
+from app.utils.logger import SessionLogger
 
-from ui.theme import (
+from app.core.shell.theme import (
     ACCENT, ACCENT2, BG, BORDER, COLOR_FAIL, ENTRY_BG, FG, FG_DIM,
     FONT_BODY, FONT_BOLD, FONT_HEAD, FONT_MONO, FONT_SUB, PAD_OUTER, PANEL,
 )
-from ui.widgets import (
+from app.core.widgets.widgets import (
     ArtistList, StatusPanel,
     divider, section_label, styled_button, styled_entry,
 )
-from ui.scroll import register_scroll_canvas
-from ui.yaml_editor import open_yaml_editor
-from ui.taskbar import (
+from app.core.widgets.scroll import register_scroll_canvas
+from app.features.artists.yaml_editor import open_yaml_editor
+from app.core.shell.taskbar import (
     clear_taskbar_progress,
     set_taskbar_error,
     set_taskbar_indeterminate,

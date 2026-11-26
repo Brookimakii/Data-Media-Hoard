@@ -27,9 +27,9 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from typing import Optional
 
-from core.catalogue import ConfigError, load_config
-from core.upload import RATING_OPTIONS, rating_label_to_code, upload_image
-from core.upload_data import (
+from app.core.data.catalogue import ConfigError, load_config
+from app.features.uploader.upload import RATING_OPTIONS, rating_label_to_code, upload_image
+from app.features.uploader.upload_data import (
     derive_source_url,
     expected_tag_path,
     fetch_description,
@@ -41,17 +41,17 @@ from core.upload_data import (
     scan_upload_folder,
     UploadedDNU,
 )
-from core.dupe_flags import DupeFlags
-from core.dupes import file_key
-from core.file_db import get_db
-from ui.scroll import register_scroll_canvas
-from ui.theme import (
+from app.core.data.dupe_flags import DupeFlags
+from app.features.duplicates.dupes import file_key
+from app.core.data.file_db import get_db
+from app.core.widgets.scroll import register_scroll_canvas
+from app.core.shell.theme import (
     ACCENT, ACCENT2, BORDER, ENTRY_BG, FG, FG_DIM,
     FONT_BODY, FONT_BOLD, FONT_HEAD, FONT_MONO, FONT_SUB, FONT_TAGS,
     PANEL, PAD_OUTER,
     COLOR_OK, COLOR_FAIL, COLOR_RUNNING,
 )
-from ui.widgets import (
+from app.core.widgets.widgets import (
     divider, section_label, styled_button, styled_entry,
 )
 
@@ -513,7 +513,7 @@ def build_uploader(parent: tk.Frame) -> None:
         desc_text.config(state="normal")
         desc_text.delete("1.0", "end")
         try:
-            from core.upload_data import _description_from_sidecar
+            from app.features.uploader.upload_data import _description_from_sidecar
             side_desc = _description_from_sidecar(img_path)
         except Exception:
             side_desc = None

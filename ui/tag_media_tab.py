@@ -20,19 +20,19 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
-from core.catalogue import ConfigError, load_config
-from core.file_db import get_db
-from core.media_scan import (
+from app.core.data.catalogue import ConfigError, load_config
+from app.core.data.file_db import get_db
+from app.core.media.media_scan import (
     iter_image_files, sync_tags, open_thumbnail_image, is_video, ffmpeg_available,
 )
-from core.upload_data import read_tag_file
-from ui.scroll import register_scroll_canvas
-from ui.theme import (
+from app.features.uploader.upload_data import read_tag_file
+from app.core.widgets.scroll import register_scroll_canvas
+from app.core.shell.theme import (
     ACCENT, ACCENT2, BORDER, ENTRY_BG, FG, FG_DIM,
     FONT_BODY, FONT_BOLD, FONT_HEAD, FONT_MONO, FONT_SUB,
     PANEL, PAD_OUTER, COLOR_OK, COLOR_FAIL,
 )
-from ui.widgets import divider, section_label, styled_button, styled_entry
+from app.core.widgets.widgets import divider, section_label, styled_button, styled_entry
 from ui.uploader_tab import TagPicker
 
 SCRIPT_DIR     = Path(__file__).parent.parent
@@ -309,7 +309,7 @@ def build_tag_media(parent: tk.Frame) -> None:
             if db is not None:
                 sidecar = sync_tags(db, base, img_path, tags)
             else:
-                from core.upload_data import write_tag_file
+                from app.features.uploader.upload_data import write_tag_file
                 sidecar = write_tag_file(img_path, base, tags)
         except OSError as e:
             status_lbl.config(text=f"✗ Save failed: {e}", fg=COLOR_FAIL)

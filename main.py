@@ -11,7 +11,7 @@ import shutil
 import tkinter as tk
 from pathlib import Path
 
-from utils.logger import setup_file_logging
+from app.utils.logger import setup_file_logging
 
 
 def _setup_sigint(root: tk.Tk) -> None:
@@ -51,10 +51,10 @@ def main() -> None:
     # while the heavy imports and tab construction run.
     root = tk.Tk()
     root.withdraw()
-    from ui.theme import install_dropdown_theme
+    from app.core.shell.theme import install_dropdown_theme
     install_dropdown_theme(root)
 
-    from ui.splash import Splash
+    from app.core.shell.splash import Splash
     splash = Splash(root, total_steps=_STARTUP_STEPS)
 
     try:
@@ -70,13 +70,13 @@ def main() -> None:
 
         splash.step("Loading cache…")
         # Load completion cache (fast — just reads a JSON file)
-        from core.ao3_scraper import init_cache, load_session_from_env
+        from app.features.fics.ao3_scraper import init_cache, load_session_from_env
         init_cache(Path(__file__).parent / "ao3_cache.json")
 
         splash.step("Opening database…")
         # Initialise file download database (path from config.yaml)
-        from core.file_db import init_db
-        from core.catalogue import load_config as _load_cfg
+        from app.core.data.file_db import init_db
+        from app.core.data.catalogue import load_config as _load_cfg
         _main_dir = Path(__file__).parent
         try:
             _cfg = _load_cfg(str(_main_dir / "config.yaml"))
@@ -97,7 +97,7 @@ def main() -> None:
         init_db(_db_path)
 
         splash.step("Loading interface…")
-        from ui.app import create_app   # imports the UI modules
+        from app.core.shell.app import create_app   # imports the UI modules
         create_app(root=root, on_progress=splash.step)
 
         _setup_sigint(root)

@@ -25,9 +25,9 @@ from tkinter import messagebox, ttk
 
 log = logging.getLogger(__name__)
 
-from core.catalogue import ConfigError, load_config
-from core.file_db import get_db
-from core.media_scan import (
+from app.core.data.catalogue import ConfigError, load_config
+from app.core.data.file_db import get_db
+from app.core.media.media_scan import (
     DEFAULT_PHASH_THRESHOLD,
     DuplicateGroup,
     find_all_duplicate_groups,
@@ -41,14 +41,14 @@ from core.media_scan import (
     imagehash_available,
     _hamming,
 )
-from ui.placement import center_over
-from ui.scroll import register_scroll_canvas
-from ui.theme import (
+from app.core.shell.placement import center_over
+from app.core.widgets.scroll import register_scroll_canvas
+from app.core.shell.theme import (
     ACCENT, ACCENT2, BORDER, ENTRY_BG, FG, FG_DIM,
     FONT_BODY, FONT_BOLD, FONT_HEAD, FONT_MONO, FONT_SUB,
     PANEL, PAD_OUTER, COLOR_OK, COLOR_FAIL, COLOR_RUNNING,
 )
-from ui.widgets import divider, section_label, styled_button, styled_entry
+from app.core.widgets.widgets import divider, section_label, styled_button, styled_entry
 
 SCRIPT_DIR     = Path(__file__).parent.parent
 DEFAULT_CONFIG = str(SCRIPT_DIR / "config.yaml")
@@ -669,7 +669,7 @@ class _CompareWindow:
         fp = str(path)
         if not db.get(fp):
             db.register(filename=path.name, filepath=fp)
-        from core.file_db import STATUS_IGNORED
+        from app.core.data.file_db import STATUS_IGNORED
         db.set_status(fp, STATUS_IGNORED)
         messagebox.showinfo("Marked ignored", f"{path.name} is now marked as ignored for upload.")
 
