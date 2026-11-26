@@ -231,7 +231,7 @@ class TaggerPage(tk.Frame):
         self._v_query.trace_add("write", lambda *_a: self._query_changed())
         self._style_filters()
         self._fbar = FilterBar(self, self._filters_changed, with_tags=False,
-                               group=self._load_group())
+                               group=self._load_group(), group_desc=self._load_group_desc())
         self._fbar.pack(fill="x", padx=20, pady=(0, 8))
 
         body = tk.Frame(self, bg=PANEL)
@@ -516,10 +516,18 @@ class TaggerPage(tk.Frame):
         except Exception:                               # noqa: BLE001
             return mg.NONE
 
+    def _load_group_desc(self) -> bool:
+        try:
+            from core.dupe_flags import DupeFlags
+            return DupeFlags(self._db.connection).get_pref("tagger.group_desc", "0") == "1"
+        except Exception:                               # noqa: BLE001
+            return False
+
     def _filters_changed(self) -> None:
         try:
             from core.dupe_flags import DupeFlags
             DupeFlags(self._db.connection).set_pref("tagger.group", self._fbar.group)
+            DupeFlags(self._db.connection).set_pref("tagger.group_desc", "1" if self._fbar.group_desc else "0")
         except Exception as e:                          # noqa: BLE001
             log.debug("tagger: group not saved: %s", e)
         self._apply_filter(reset=True)
@@ -602,7 +610,7 @@ class TaggerPage(tk.Frame):
         if flt.active:
             now = time.time()
             keep = [p for p in keep if mg.keep(p, flt, None, self._mtime(p), now)]
-        groups = mg.arrange(self._sorted(keep), group, self._sort_desc, self._mtime, self._base)
+        groups = mg.arrange(self._sorted(keep), group, self._fbar.group_desc, self._mtime, self._base)
         keep = [p for _label, ps in groups for p in ps]
         self._spans = []
         if group != mg.NONE:

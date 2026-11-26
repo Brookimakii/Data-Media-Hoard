@@ -4,18 +4,22 @@ ui/media_page.py
 Media Library: look at all your downloaded media and decide what may be uploaded.
 
     ┌ folder  [Browse] [Load]                                   N images · M selected ┐
-    │ [All] [Flagged DNU] [Not flagged]   Search ...   Sort ▾ ▲  [↻]                   │
-    │ filters (tags, site, type, date) · Group by                                      │
-    ├──────────────────────────────────────────────────────────────────────────────────┤
-    │  thumbnail grid (click, Ctrl/Shift+click, Ctrl+A); a red DNU badge on flagged    │
-    │  files; double-click opens the image large (←/→)                                 │
-    └──────────────────────────────────────────────────────────────────────────────────┘
-    [⊘ Flag Do Not Upload] [✔ Remove flag]  [🔍 Enlarge]
+    │ Search ...                                      Sort ▾ ▲  [↻]                    │
+    │ filters (tags, site, type, date) · Group by · Do Not Upload / Duplicates / Edits  │
+    ├────────────────────────────────────────┬─────────────────────────────────────────┤
+    │  thumbnail grid (click, Ctrl/Shift+     │  the image in detail (wheel = zoom,     │
+    │  click, Ctrl+A). Badges: red DNU,       │  drag = move); drag the bar between     │
+    │  amber DUP (thrown-away copy),          │  the two to resize                      │
+    │  blue EDIT (marked "It's an edit")      │                                         │
+    └────────────────────────────────────────┴─────────────────────────────────────────┘
+    [⊘ Flag Do Not Upload] [✔ Remove flag]
 
 The filters, sort and grouping are the Tagger's (core.media_group / core.sort_paths).
 The flag is the ONE do-not-upload flag (core.dnu): the Uploader and the Tagger leave flagged
 files out, the duplicate finder sets it too. Nothing is ever deleted from disk.
-Keys: arrows move, Space/Enter enlarge, D flag, U remove the flag, Ctrl+A select all.
+Duplicates and edits are the Duplicates page's decisions (core.media_marks): DUP = a copy
+thrown away in the review (not the copy kept, not an edit); EDIT = marked "It's an edit". Filters "Duplicates" / "Edits": All, Only, Hide.
+Keys: arrows move, D flag, U remove the flag, Ctrl+A select all, Esc clear the selection.
 """
 
 from __future__ import annotations
@@ -33,7 +37,7 @@ from tkinter import filedialog
 from PIL import Image, ImageTk
 
 from core import media_group as mg
-from core import name_search, sort_paths as sp, tagger_data as td
+from core import media_marks as dm, name_search, sort_paths as sp, tagger_data as td
 from core.dnu import DoNotUpload
 from core.dupes_meta import View
 from core.file_db import get_db
@@ -45,24 +49,24 @@ from ui.tagger_page import _download_base
 from ui.theme import (
     ACCENT, BORDER, COLOR_FAIL, COLOR_OK, ENTRY_BG, FG, FG_DIM, FONT_BTN, FONT_SUB, PANEL, SEL_BG,
 )
-from ui import back_stack
 
 _UI = FONT_BTN[0]
 _CELL = 164
 _HEAD_H = 34
 _RED = "#d9534f"
+_AMBER = "#d9a441"
+_BLUE = "#4f8fd9"
 _POLL_MS = 120
 _PHOTO_CACHE = 500
 _REASON = "flagged in the Media Library"
 log = logging.getLogger(__name__)
 
-_FILTERS = (("all", "All"), ("flagged", "Flagged DNU"), ("clear", "Not flagged"))
 _ACTIVE: "MediaPage | None" = None
 _KEYS_BOUND = False
 _KEYS = (("<Left>", "left"), ("<Right>", "right"), ("<Up>", "up"), ("<Down>", "down"),
-         ("<Return>", "enter"), ("<space>", "enter"), ("<Escape>", "escape"),
+         ("<Escape>", "escape"),
          ("<Control-a>", "all"), ("<Control-A>", "all"), ("<Key-d>", "flag"),
-         ("<Key-u>", "unflag"), ("<Prior>", "prev"), ("<Next>", "next"))
+         ("<Key-u>", "unflag"))
 
 
 def _activate(page: "MediaPage") -> None:
@@ -93,15 +97,16 @@ class MediaPage(tk.Frame):
         self._spans: list[tuple[str, int, int]] = []
         self._jpgs: dict[Path, bytes | None] = {}
         self._photos: "OrderedDict[Path, ImageTk.PhotoImage]" = OrderedDict()
-        self._screen = "grid"
         self._viewing: Path | None = None
+        self._marks = dm.Marks()
+        self._marks_q: "queue.Queue | None" = None
+        self._show_job: str | None = None
         self._loading: "queue.Queue | None" = None
         self._thumbs = td.ThumbStore(db_path) if db_path else None
         self._loader = td.ThumbLoader(self._thumbs) if self._thumbs else None
         self._vview = View()
         self._sort_mode, self._sort_desc = self._load_sort()
         self._build()
-        back_stack.register(self.handle_back)
         _activate(self)
         self.after(_POLL_MS, self._poll)
 
@@ -119,14 +124,6 @@ class MediaPage(tk.Frame):
 
         bar = tk.Frame(self, bg=PANEL)
         bar.pack(fill="x", pady=(0, 8), **pad)
-        self._v_filter = tk.StringVar(value="all")
-        self._filter_btns: dict[str, tk.Label] = {}
-        for key, label in _FILTERS:
-            b = tk.Label(bar, text=label, bg=ENTRY_BG, fg=FG, font=FONT_BTN, padx=12, pady=5,
-                         cursor="hand2")
-            b.pack(side="left", padx=(0, 6))
-            b.bind("<Button-1>", lambda _e, k=key: self._set_filter(k))
-            self._filter_btns[key] = b
         _Button(bar, "↻", self._reload_flags).pack(side="right", padx=(8, 0))
         self._btn_dir = _Button(bar, "▼" if self._sort_desc else "▲", self._flip_sort)
         self._btn_dir.pack(side="right", padx=(6, 0))
@@ -141,8 +138,9 @@ class MediaPage(tk.Frame):
         self._v_query = tk.StringVar()
         _entry(bar, self._v_query).pack(side="left", fill="x", expand=True, ipady=4)
         self._v_query.trace_add("write", lambda *_a: self._query_changed())
-        self._style_filters()
-        self._fbar = FilterBar(self, self._filters_changed, with_tags=True, group=self._load_group())
+        self._fbar = FilterBar(self, self._filters_changed, with_tags=True, group=self._load_group(),
+                               group_desc=self._pref("media.group_desc", "0") == "1",
+                               with_marks=True)
         self._fbar.pack(fill="x", padx=20, pady=(0, 8))
 
         # bottom first, so the grid takes what is left
@@ -155,52 +153,92 @@ class MediaPage(tk.Frame):
         self._btn_flag.pack(side="left")
         self._btn_unflag = _Button(acts, "✔  Remove flag  (U)", self._unflag)
         self._btn_unflag.pack(side="left", padx=(8, 0))
-        self._btn_enlarge = _Button(acts, "🔍  Enlarge", self._enlarge)
-        self._btn_enlarge.pack(side="left", padx=(8, 0))
         _Button(acts, "Select all", self._select_all).pack(side="left", padx=(8, 0))
         self._sel_info = tk.Label(acts, text="", bg=PANEL, fg=FG_DIM, font=FONT_SUB)
         self._sel_info.pack(side="left", padx=(14, 0))
 
-        self._stage = tk.Frame(self, bg=PANEL, width=1, height=1)
-        self._stage.pack_propagate(False)
-        self._stage.pack(fill="both", expand=True, padx=20, pady=(0, 6))
-        self._grid = CanvasList(self._stage, _CELL, self._draw_row, self._grid_click,
-                                self._grid_double, PANEL)
+        # grid on the left, the image in detail on the right, a draggable bar between them
+        self._paned = tk.PanedWindow(self, orient="horizontal", bg=PANEL, bd=0, sashwidth=8,
+                                     sashrelief="flat", opaqueresize=True)
+        self._paned.pack(fill="both", expand=True, padx=20, pady=(0, 6))
+        left = tk.Frame(self._paned, bg=PANEL, width=1, height=1)
+        left.pack_propagate(False)
+        self._viewer = tk.Frame(self._paned, bg=PANEL, width=1, height=1)
+        self._viewer.pack_propagate(False)
+        self._paned.add(left, stretch="always", minsize=260)
+        self._paned.add(self._viewer, stretch="always", minsize=240)
+        self._grid = CanvasList(left, _CELL, self._draw_row, self._grid_click, lambda _r, _x: None, PANEL)
+        self._grid.pack(fill="both", expand=True)
         self._grid.canvas.bind("<Configure>", lambda _e: self._on_resize(), add="+")
         self._grid.canvas.bind("<Button-1>", lambda _e: self._grid.canvas.focus_set(), add="+")
         self._build_viewer()
-        self._show("grid")
+        self.bind("<Map>", lambda _e: self.after(60, self._first_split), add="+")
+
+    def _first_split(self) -> None:
+        """Start with the detail view taking about 45 % of the width (once)."""
+        if getattr(self, "_split_done", False) or self._paned.winfo_width() < 400:
+            return
+        self._split_done = True
+        try:
+            self._paned.sash_place(0, int(self._paned.winfo_width() * 0.55), 0)
+        except tk.TclError:
+            pass
 
     def _build_viewer(self) -> None:
-        self._viewer = tk.Frame(self._stage, bg=PANEL)
         head = tk.Frame(self._viewer, bg=PANEL)
         head.pack(fill="x", pady=(0, 4))
-        _Button(head, "‹  Grid", self._to_grid).pack(side="left")
-        self._v_name = tk.Label(head, text="", bg=PANEL, fg=FG, font=FONT_SUB, anchor="w")
-        self._v_name.pack(side="left", padx=12)
-        self._v_flag = tk.Label(head, text="", bg=PANEL, fg=_RED, font=(_UI, 10, "bold"))
-        self._v_flag.pack(side="left")
-        _Button(head, "Next  ›", lambda: self._step(1)).pack(side="right")
-        _Button(head, "‹  Prev", lambda: self._step(-1)).pack(side="right", padx=(0, 6))
         self._btn_vunflag = _Button(head, "✔ Remove flag", self._unflag)
-        self._btn_vunflag.pack(side="right", padx=(0, 14))
+        self._btn_vunflag.pack(side="right")
         self._btn_vflag = _Button(head, "⊘ Flag DNU", self._flag, "danger")
         self._btn_vflag.pack(side="right", padx=(0, 6))
-        _Button(head, "Fit", lambda: self._vview.reset()).pack(side="right", padx=(0, 14))
+        _Button(head, "Fit", lambda: self._vview.reset()).pack(side="right", padx=(0, 10))
+        self._v_name = tk.Label(head, text="Click an image to see it here.", bg=PANEL, fg=FG,
+                                font=FONT_SUB, anchor="w")
+        self._v_name.pack(side="left", fill="x", expand=True)
+        self._v_flag = tk.Label(self._viewer, text="", bg=PANEL, fg=_RED, font=(_UI, 10, "bold"),
+                                anchor="w", justify="left")
+        self._v_flag.pack(fill="x")
+        self._v_flag.bind("<Configure>", lambda e: self._v_flag.config(wraplength=e.width))
+        self._build_stats()
         self._pane = _Pane(self._viewer, self._vview, lambda pane: pane.request_redraw())
         self._pane.pack(fill="both", expand=True)
 
-    def _show(self, name: str) -> None:
-        self._screen = name
-        self._grid.pack_forget()
-        self._viewer.pack_forget()
-        (self._grid if name == "grid" else self._viewer).pack(fill="both", expand=True)
+    def _build_stats(self) -> None:
+        """Counts under the image: Do Not Upload / Duplicates / Edits for the whole library,
+        what the filters show, and what is selected."""
+        box = tk.Frame(self._viewer, bg=ENTRY_BG)
+        box.pack(side="bottom", fill="x", pady=(6, 0))
+        self._stat: dict[tuple[str, str], tk.Label] = {}
+        heads = ("", "Library", "Shown", "Selected")
+        rows = (("dnu", "⊘ Do Not Upload", _RED), ("dup", "Duplicates", _AMBER),
+                ("edit", "Edits", _BLUE))
+        for c, h in enumerate(heads):
+            tk.Label(box, text=h, bg=ENTRY_BG, fg=FG_DIM, font=(_UI, 9)).grid(
+                row=0, column=c, sticky="e" if c else "w", padx=(10, 10), pady=(4, 0))
+        for r, (key, label, color) in enumerate(rows, start=1):
+            tk.Label(box, text=label, bg=ENTRY_BG, fg=color, font=(_UI, 10, "bold")).grid(
+                row=r, column=0, sticky="w", padx=(10, 10), pady=(0, 3 if r == len(rows) else 0))
+            for c, col in enumerate(("lib", "view", "sel"), start=1):
+                lab = tk.Label(box, text="–", bg=ENTRY_BG, fg=FG, font=(_UI, 10))
+                lab.grid(row=r, column=c, sticky="e", padx=(10, 10),
+                         pady=(0, 3 if r == len(rows) else 0))
+                self._stat[(key, col)] = lab
+        box.grid_columnconfigure(0, weight=1)
 
-    def handle_back(self) -> bool:
-        if self.winfo_ismapped() and self._screen == "viewer":
-            self._to_grid()
-            return True
-        return False
+    def _update_stats(self) -> None:
+        def counts(paths) -> tuple[int, int, int]:
+            f = d = e = 0
+            for p in paths:
+                f += p in self._flagged
+                d += p in self._marks.dupes
+                e += p in self._marks.edits
+            return f, d, e
+        loaded = self._paths
+        sel = self._selected_paths()
+        for col, paths in (("lib", loaded), ("view", self._view), ("sel", sel)):
+            shown = counts(paths) if (paths or col != "sel") else None
+            for k, key in enumerate(("dnu", "dup", "edit")):
+                self._stat[(key, col)].config(text=str(shown[k]) if shown else "–")
 
     # ══ Keys ══════════════════════════════════════════════════════════════════
     def _typing(self) -> bool:
@@ -216,16 +254,7 @@ class MediaPage(tk.Frame):
         elif name == "unflag":
             self._unflag()
         elif name == "escape":
-            if self._screen == "viewer":
-                self._to_grid()
-            else:
-                self._changed_cells(self._sel.clear())
-        elif name == "enter":
-            if self._screen == "grid":
-                self._enlarge()
-        elif name in ("prev", "next"):
-            if self._screen == "viewer":
-                self._step(-1 if name == "prev" else 1)
+            self._changed_cells(self._sel.clear())
         elif name in ("left", "right", "up", "down"):
             self._arrow(name)
 
@@ -233,10 +262,6 @@ class MediaPage(tk.Frame):
         if not self._view:
             return
         step = {"left": -1, "right": 1, "up": -1, "down": 1}[name]
-        if self._screen == "viewer":
-            if name in ("left", "right"):
-                self._step(step)
-            return
         cur = self._sel.ordered()[-1] if len(self._sel) else (0 if step > 0 else len(self._view) - 1)
         if len(self._sel) and name in ("up", "down"):
             nxt = self._vertical(cur, step)
@@ -297,8 +322,42 @@ class MediaPage(tk.Frame):
         self._sel.clear()
         self._fbar.set_sites(mg.sites_in(paths))
         self._apply_filter(reset=True)
-        self._say(f"{len(paths)} file(s) loaded, {len(flagged)} flagged do-not-upload."
-                  if paths else "No images in that folder.")
+        self._marks = dm.Marks()
+        self._say(f"{len(paths)} file(s) loaded, {len(flagged)} flagged do-not-upload. "
+                  "Reading duplicates and edits…" if paths else "No images in that folder.")
+        if paths:
+            self._start_marks(paths)
+
+    def _start_marks(self, paths: list[Path]) -> None:
+        """Read what the Duplicates page decided (a thread). The badges and filters appear when
+        it is done."""
+        import sqlite3
+        out = self._marks_q = queue.Queue()
+        db_path = self._db_path
+
+        def work() -> None:
+            try:
+                conn = sqlite3.connect(db_path, timeout=10) if db_path else self._db.connection
+                try:
+                    out.put((out, dm.analyse(conn, paths), None))
+                finally:
+                    if db_path:
+                        conn.close()
+            except Exception as e:                              # noqa: BLE001
+                out.put((out, dm.Marks(), str(e)))
+        threading.Thread(target=work, name="media-marks", daemon=True).start()
+
+    def _marks_done(self, marks: "dm.Marks", error: str | None) -> None:
+        self._marks_q = None
+        self._marks = marks
+        self._apply_filter()
+        self._update_viewer_flag()
+        if error:
+            self._say(f"Duplicates and edits could not be checked: {error}", error=True)
+            return
+        note = ""
+        self._say(f"{len(self._paths)} file(s): {len(self._flagged)} flagged do-not-upload, "
+                  f"{len(marks.dupes)} duplicates, {len(marks.edits)} edits.{note}")
 
     def _reload_flags(self) -> None:
         """Read the flags again (the duplicate finder or the Uploader may have set some)."""
@@ -308,16 +367,6 @@ class MediaPage(tk.Frame):
         self._say(f"{len(self._flagged)} flagged do-not-upload.")
 
     # ══ Filter, sort, group ═══════════════════════════════════════════════════
-    def _set_filter(self, key: str) -> None:
-        self._v_filter.set(key)
-        self._style_filters()
-        self._apply_filter(reset=True)
-
-    def _style_filters(self) -> None:
-        for key, b in self._filter_btns.items():
-            on = key == self._v_filter.get()
-            b.config(bg=ACCENT if on else ENTRY_BG, fg="#ffffff" if on else FG)
-
     def _query_changed(self) -> None:
         if getattr(self, "_q_job", None):
             self.after_cancel(self._q_job)
@@ -343,6 +392,7 @@ class MediaPage(tk.Frame):
 
     def _filters_changed(self) -> None:
         self._set_pref("media.group", self._fbar.group)
+        self._set_pref("media.group_desc", "1" if self._fbar.group_desc else "0")
         self._apply_filter(reset=True)
 
     def _load_sort(self) -> tuple[str, bool]:
@@ -374,14 +424,17 @@ class MediaPage(tk.Frame):
                              lambda p: len(self._tags.get(p, [])))
 
     def _apply_filter(self, reset: bool = False) -> None:
-        mode = self._v_filter.get()
+        dnu_mode = self._fbar.dnu
         tag_text, name_text = name_search.split_tagger_query(self._v_query.get())
         inc, exc = td.parse_query(tag_text)
         n_inc, n_exc = name_search.parse(name_text)
         keep: list[Path] = []
+        dup_mode, edit_mode = self._fbar.marks
         for p in self._paths:
             flagged = p in self._flagged
-            if (mode == "flagged" and not flagged) or (mode == "clear" and flagged):
+            if (dnu_mode == dm.ONLY and not flagged) or (dnu_mode == dm.HIDE and flagged):
+                continue
+            if not dm.keep(p, self._marks, dup_mode, edit_mode):
                 continue
             tags = self._tags.get(p, [])
             if inc or exc:
@@ -405,7 +458,7 @@ class MediaPage(tk.Frame):
             keep = [p for p in keep
                     if mg.keep(p, flt, len(self._tags.get(p, [])) if flt.tags != mg.ANY else None,
                                self._mtime(p), now)]
-        groups = mg.arrange(self._sorted(keep), group, self._sort_desc, self._mtime, self._base)
+        groups = mg.arrange(self._sorted(keep), group, self._fbar.group_desc, self._mtime, self._base)
         keep = [p for _label, ps in groups for p in ps]
         self._spans = []
         if group != mg.NONE:
@@ -498,10 +551,13 @@ class MediaPage(tk.Frame):
                               font=(_UI, 16), tags=(tag,))
             c.create_text(x + 10, y + _CELL - 12, text=path.name[:22], fill=FG_DIM, anchor="w",
                           font=(_UI, 8), tags=(tag,))
-            if flagged:
-                c.create_rectangle(x + 6, y + 6, x + 46, y + 24, fill=_RED, outline="", tags=(tag,))
-                c.create_text(x + 26, y + 15, text="DNU", fill="#ffffff", font=(_UI, 9, "bold"),
+            bx = x + 6
+            for text, color in self._badges(path):
+                w = 12 + 7 * len(text)
+                c.create_rectangle(bx, y + 6, bx + w, y + 24, fill=color, outline="", tags=(tag,))
+                c.create_text(bx + w // 2, y + 15, text=text, fill="#ffffff", font=(_UI, 9, "bold"),
                               tags=(tag,))
+                bx += w + 4
 
     def _item_at(self, row: int, x: int) -> int | None:
         if not 0 <= row < len(self._rows) or self._rows[row][0] != "cells":
@@ -523,12 +579,6 @@ class MediaPage(tk.Frame):
         state = self._grid.last_state
         self._changed_cells(self._sel.click(i, ctrl=bool(state & 0x4), shift=bool(state & 0x1)))
 
-    def _grid_double(self, row: int, x: int) -> None:
-        i = self._item_at(row, x)
-        if i is not None:
-            self._changed_cells(self._sel.click(i))
-            self._open(self._view[i])
-
     def _select_all(self) -> None:
         self._changed_cells(self._sel.select_all(len(self._view)))
 
@@ -536,6 +586,7 @@ class MediaPage(tk.Frame):
         for r in {self._row_of[i] for i in idxs if i < len(self._row_of)}:
             self._grid.redraw_row(r)
         self._update_count()
+        self._schedule_show()
 
     def _selected_paths(self) -> list[Path]:
         return [self._view[i] for i in self._sel.ordered() if i < len(self._view)]
@@ -545,11 +596,10 @@ class MediaPage(tk.Frame):
         flagged = sum(1 for p in self._view if p in self._flagged)
         self._count.config(text=(f"{n} images · {flagged} flagged" + (f" · {m} selected" if m else ""))
                            if self._paths else "")
+        self._update_stats()
 
     # ══ Flags ═════════════════════════════════════════════════════════════════
     def _targets(self) -> list[Path]:
-        if self._screen == "viewer" and self._viewing is not None:
-            return [self._viewing]
         return self._selected_paths()
 
     def _flag(self) -> None:
@@ -580,7 +630,7 @@ class MediaPage(tk.Frame):
             return
         self._say((f"{len(paths)} image(s) flagged do-not-upload; the Uploader will leave them out."
                    if on else f"Flag removed from {len(paths)} image(s)."))
-        if self._v_filter.get() == "all":
+        if self._fbar.dnu == dm.ANY and self._fbar.marks == (dm.ANY, dm.ANY):
             for p in paths:
                 i = self._index.get(p)
                 if i is not None:
@@ -590,41 +640,54 @@ class MediaPage(tk.Frame):
             self._apply_filter()
         self._update_viewer_flag()
 
-    # ══ Viewer ════════════════════════════════════════════════════════════════
-    def _enlarge(self) -> None:
+    # ══ Detail view (next to the grid) ════════════════════════════════════════
+    def _schedule_show(self) -> None:
+        """Show the last selected image on the right (a moment after the last click)."""
+        if self._show_job:
+            self.after_cancel(self._show_job)
+        self._show_job = self.after(60, self._show_current)
+
+    def _show_current(self) -> None:
+        self._show_job = None
         sel = self._selected_paths()
-        if not sel:
-            self._say("Select an image first.")
-            return
-        self._open(sel[0])
-
-    def _open(self, path: Path) -> None:
-        self._focus(path)
-        self._show("viewer")
-
-    def _focus(self, path: Path) -> None:
-        self._viewing = path
-        self._vview.reset()
-        self._pane.show(str(path))
-        pos = self._index.get(path, -1) + 1
-        self._v_name.config(text=f"{path.name}   ·   {pos} / {len(self._view)}")
+        a = self._view[self._sel.anchor] if self._sel.anchor is not None \
+            and self._sel.anchor in self._sel and self._sel.anchor < len(self._view) else None
+        path = a or (sel[-1] if sel else None)
+        if path != self._viewing:
+            self._viewing = path
+            self._vview.reset()
+            if path is not None:
+                self._pane.show(str(path))
         self._update_viewer_flag()
 
+    def _badges(self, path: Path) -> list[tuple[str, str]]:
+        out = []
+        if path in self._flagged:
+            out.append(("DNU", _RED))
+        if path in self._marks.dupes:
+            out.append(("DUP", _AMBER))
+        if path in self._marks.edits:
+            out.append(("EDIT", _BLUE))
+        return out
+
     def _update_viewer_flag(self) -> None:
-        self._v_flag.config(text="⊘ DO NOT UPLOAD" if self._viewing in self._flagged else "")
-
-    def _to_grid(self) -> None:
-        self._show("grid")
-        if self._viewing in self._index:
-            self._grid.see(self._row_of[self._index[self._viewing]])
-
-    def _step(self, d: int) -> None:
-        i = self._index.get(self._viewing)
-        if i is None:
+        p = self._viewing
+        if p is None:
+            self._v_name.config(text="Click an image to see it here.")
+            self._v_flag.config(text="")
             return
-        j = max(0, min(len(self._view) - 1, i + d))
-        self._changed_cells(self._sel.click(j))
-        self._focus(self._view[j])
+        n = len(self._sel)
+        pos = self._index.get(p, -1) + 1
+        self._v_name.config(text=f"{p.name}   ·   {pos} / {len(self._view)}"
+                                 + (f"   ({n} selected)" if n > 1 else ""))
+        lines = []
+        if p in self._flagged:
+            lines.append("⊘ DO NOT UPLOAD")
+        if p in self._marks.dupes:
+            lines.append(f"Duplicate thrown away in the review: {self._marks.dupes[p]}")
+        if p in self._marks.edits:
+            lines.append("Marked as an edit in the duplicate review.")
+        self._v_flag.config(text="   ·   ".join(lines))
 
     # ══ Polling ═══════════════════════════════════════════════════════════════
     def _poll(self) -> None:
@@ -633,6 +696,13 @@ class MediaPage(tk.Frame):
         if self._loading is not None:
             try:
                 self._loaded(*self._loading.get_nowait())
+            except queue.Empty:
+                pass
+        if self._marks_q is not None:
+            try:
+                q, marks, err = self._marks_q.get_nowait()
+                if q is self._marks_q:
+                    self._marks_done(marks, err)
             except queue.Empty:
                 pass
         if self._loader is not None:

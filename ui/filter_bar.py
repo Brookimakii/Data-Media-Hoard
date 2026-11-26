@@ -15,6 +15,7 @@ import tkinter as tk
 from typing import Callable
 
 from core import media_group as mg
+from core import media_marks as dm
 from ui.artists_page import _Button
 from ui.theme import ACCENT, BG, ENTRY_BG, FG, FG_DIM, FONT_BTN, FONT_SUB, PANEL
 
@@ -23,7 +24,8 @@ _ALL_SITES = "All"
 
 class FilterBar(tk.Frame):
     def __init__(self, parent: tk.Misc, on_change: Callable[[], None], with_tags: bool = True,
-                 group: str = mg.NONE, bg: str = PANEL) -> None:
+                 group: str = mg.NONE, bg: str = PANEL, group_desc: bool = False,
+                 with_marks: bool = False) -> None:
         super().__init__(parent, bg=bg)
         self._bg = bg
         self._on_change = on_change
@@ -31,10 +33,19 @@ class FilterBar(tk.Frame):
         self._v_site = tk.StringVar(value=_ALL_SITES)
         self._v_kind = tk.StringVar(value=dict(mg.KIND_CHOICES)[""])
         self._v_age = tk.StringVar(value=dict(mg.AGE_CHOICES)[0])
+        self._group_desc = group_desc
+        self._v_dnu = tk.StringVar(value=dict(dm.CHOICES)[dm.ANY])
+        self._v_dup = tk.StringVar(value=dict(dm.CHOICES)[dm.ANY])
+        self._v_edit = tk.StringVar(value=dict(dm.CHOICES)[dm.ANY])
         self._v_group = tk.StringVar(value=dict(mg.GROUPS).get(group, dict(mg.GROUPS)[mg.NONE]))
 
+        if with_marks:                    # claims the bottom line first (pack order)
+            self._row2 = tk.Frame(self, bg=bg)
+            self._row2.pack(side="bottom", fill="x", pady=(6, 0))
         # right side first: Reset keeps its place, the menus take what is left
         _Button(self, "Reset", self.reset).pack(side="right", padx=(8, 0))
+        self._btn_gdir = _Button(self, "▼" if group_desc else "▲", self._flip_group)
+        self._btn_gdir.pack(side="right", padx=(6, 0))
         self._group_menu = self._menu("Group by", self._v_group, [l for _k, l in mg.GROUPS],
                                       side="right", width=12)
         if with_tags:
@@ -42,11 +53,40 @@ class FilterBar(tk.Frame):
         self._site_menu = self._menu("Site", self._v_site, [_ALL_SITES], width=10)
         self._menu("Type", self._v_kind, [l for _k, l in mg.KIND_CHOICES], width=8)
         self._menu("Date", self._v_age, [l for _k, l in mg.AGE_CHOICES], width=12)
+        if with_marks:                    # on the second line: the first one is already full
+            self._menu("Do Not Upload", self._v_dnu, [l for _k, l in dm.CHOICES], width=6,
+                       parent=self._row2)
+            self._menu("Duplicates", self._v_dup, [l for _k, l in dm.CHOICES], width=6,
+                       parent=self._row2)
+            self._menu("Edits", self._v_edit, [l for _k, l in dm.CHOICES], width=6,
+                       parent=self._row2)
+
+    def _flip_group(self) -> None:
+        self._group_desc = not self._group_desc
+        self._btn_gdir.config(text="▼" if self._group_desc else "▲")
+        self._on_change()
+
+    @property
+    def group_desc(self) -> bool:
+        """Order of the groups (independent of the sort order)."""
+        return self._group_desc
+
+    @property
+    def dnu(self) -> str:
+        """The Do Not Upload filter: ANY, ONLY (flagged) or HIDE (not flagged only)."""
+        return next((k for k, l in dm.CHOICES if l == self._v_dnu.get()), dm.ANY)
+
+    @property
+    def marks(self) -> tuple[str, str]:
+        """(duplicates, edits): each core.media_marks ANY / ONLY / HIDE."""
+        by = lambda label: next((k for k, l in dm.CHOICES if l == label), dm.ANY)
+        return by(self._v_dup.get()), by(self._v_edit.get())
 
     def _menu(self, title: str, var: tk.StringVar, labels: list[str], side: str = "left",
-              width: int = 10) -> tk.OptionMenu:
-        lbl = tk.Label(self, text=title, bg=self._bg, fg=FG_DIM, font=FONT_SUB)
-        m = tk.OptionMenu(self, var, *labels, command=lambda _v: self._on_change())
+              width: int = 10, parent: tk.Misc | None = None) -> tk.OptionMenu:
+        parent = parent or self
+        lbl = tk.Label(parent, text=title, bg=self._bg, fg=FG_DIM, font=FONT_SUB)
+        m = tk.OptionMenu(parent, var, *labels, command=lambda _v: self._on_change())
         m.config(bg=ENTRY_BG, fg=FG, activebackground=ACCENT, activeforeground=FG,
                  highlightthickness=0, relief="flat", font=FONT_BTN, width=width, anchor="w")
         if side == "right":
@@ -86,4 +126,7 @@ class FilterBar(tk.Frame):
         self._v_site.set(_ALL_SITES)
         self._v_kind.set(dict(mg.KIND_CHOICES)[""])
         self._v_age.set(dict(mg.AGE_CHOICES)[0])
+        self._v_dnu.set(dict(dm.CHOICES)[dm.ANY])
+        self._v_dup.set(dict(dm.CHOICES)[dm.ANY])
+        self._v_edit.set(dict(dm.CHOICES)[dm.ANY])
         self._on_change()

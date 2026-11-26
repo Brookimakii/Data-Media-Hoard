@@ -135,7 +135,8 @@ class UploaderPage(tk.Frame):
         self._stats = {UPLOADED: 0, SKIPPED: 0, DNU: 0, FAILED: 0}
 
         self._build_top()
-        self._fbar = FilterBar(self, self._filters_changed, with_tags=True, group=self._load_group())
+        self._fbar = FilterBar(self, self._filters_changed, with_tags=True, group=self._load_group(),
+                               group_desc=self._load_group_desc())
         self._build_folder()
         self._build_wizard()
         self._build_bottom()
@@ -504,9 +505,17 @@ class UploaderPage(tk.Frame):
         except Exception:                               # noqa: BLE001
             return mg.NONE
 
+    def _load_group_desc(self) -> bool:
+        try:
+            return DupeFlags(get_db().connection).get_pref("uploader.group_desc", "0") == "1"
+        except Exception:                               # noqa: BLE001
+            return False
+
     def _filters_changed(self) -> None:
         self._tag_index, self._tagged = None, {}          # tag files may have changed: list again
         try:
+            DupeFlags(get_db().connection).set_pref(
+                "uploader.group_desc", "1" if self._fbar.group_desc else "0")
             DupeFlags(get_db().connection).set_pref("uploader.group", self._fbar.group)
         except Exception as e:                          # noqa: BLE001
             log.debug("uploader: group not saved: %s", e)
@@ -566,7 +575,7 @@ class UploaderPage(tk.Frame):
         kept = [f for f in named
                 if mg.keep(f, flt, self._is_tagged(f) if flt.tags != mg.ANY else None,
                            self._mtime(f), now)]
-        groups = mg.arrange(self._sorted(kept), group, self._sort_desc, self._mtime, self._base)
+        groups = mg.arrange(self._sorted(kept), group, self._fbar.group_desc, self._mtime, self._base)
         self._files = [f for _label, fs in groups for f in fs]
         self._groups = {f: label for label, fs in groups for f in fs} if group != mg.NONE else {}
         narrowed = bool(inc or exc or flt.active)

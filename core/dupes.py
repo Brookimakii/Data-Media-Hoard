@@ -55,7 +55,7 @@ VIDEO_EXT = {".mp4", ".webm", ".mov", ".mkv", ".avi", ".flv", ".m4v"}
 MEDIA_EXT = IMAGE_EXT | VIDEO_EXT
 LOSSLESS_FMT = {"png", "bmp", "tiff", "tif"}
 
-FLOOR = 80.0            # lowest similarity % ever computed (the slider's minimum)
+FLOOR = 0.0             # lowest similarity % ever computed (the slider's minimum)
 NCC_MIN = 0.75          # thumbnails must correlate at least this much
 ASPECT_TOL = 0.35       # relative aspect-ratio difference allowed
 DUR_TOL = 0.03          # clips match only if their lengths differ by at most 3% (+0.5 s)

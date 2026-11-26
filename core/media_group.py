@@ -117,9 +117,9 @@ def arrange(paths: Iterable[Path], group: str = NONE, descending: bool = False,
             base: Path | None = None) -> list[tuple[str, list[Path]]]:
     """Split `paths` (already in the wanted order) into groups.
 
-    Inside a group the given order is kept. Groups follow the direction of the sort: dates
-    oldest first (newest first when `descending`), everything else A to Z (Z to A);
-    "Unknown" is always last. Without grouping there is one group with an empty label.
+    Inside a group the given order is kept. `descending` is the order of the GROUPS only (the
+    sort direction is separate): dates oldest first (newest first when `descending`),
+    everything else A to Z (Z to A); "Unknown" is always last. Without grouping there is one group with an empty label.
     """
     paths = list(paths)
     if group == NONE or not group:
